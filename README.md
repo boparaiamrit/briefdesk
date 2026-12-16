@@ -23,11 +23,11 @@
 
 ---
 
-**briefdesk** is a standalone native **Rust + GPUI** Windows tray application and local **Node 24** read-only MCP bridge that brings your **Google Calendar, Gmail, Google Tasks, and WhatsApp** straight into **VS Code (Claude Code & OpenAI Codex)** via instant slash commands (**`/today`**, **`/pending`**, and **`/brief`**).
+**briefdesk** is a standalone native **Rust + GPUI** Windows tray application and local **Node 24** MCP bridge that brings your **Google Calendar, Gmail, Google Tasks, and WhatsApp** straight into **VS Code (Claude Code & OpenAI Codex)** via instant slash commands (**`/today`**, **`/pending`**, and **`/brief`**), safe sandboxed WhatsApp file downloads & recall, and **two-step confirmation-gated WhatsApp replies** protected by a human-only **Send Blocklist**.
 
 On machines where the Google Workspace CLI (`gws`) is already authenticated, BriefDesk detects and reuses your session automatically with zero re-login — and for fresh laptops or teammates, it includes a guided 4-step `gws` onboarding wizard plus a persistent **WhatsApp Linked Device** QR/pairing session holder.
 
-No cloud relay servers, no Electron bloat, no Chromium/Puppeteer headless browser, no WhatsApp Desktop UWP scraping, and **strictly read-only** — BriefDesk never sends messages, never replies to emails, and never clears unread badges on your phone.
+No cloud relay servers, no Electron bloat, no Chromium/Puppeteer headless browser, no WhatsApp Desktop UWP scraping — Google Workspace stays **strictly read-only**, and WhatsApp sending is locked behind duplicate-name disambiguation, a permanent Send Blocklist, Block-All-Groups-by-Default, and server-enforced two-step user confirmation.
 
 ## Highlights
 
@@ -35,7 +35,12 @@ No cloud relay servers, no Electron bloat, no Chromium/Puppeteer headless browse
 - **Persistent WhatsApp Linked Device Holder (`@whiskeysockets/baileys` + `node:sqlite`).** Connects as its own official WhatsApp **Linked Device** over pure WebSocket (~50 MB RAM, zero headless browser), renders a razor-sharp **QR code PNG** with symmetric 4-module quiet zone (plus an **8-digit phone pairing code** option), handles Baileys `code=515` post-scan handshake restart silently in `300 ms`, and persists auth credentials plus an FTS5-indexed local SQLite message cache across restarts.
 - **Daily Brief Noise Filter (Per-Group Mute).** Mute noisy WhatsApp group chats with one click inside the WhatsApp tab so `/today` and `/pending` stay laser-focused on real people waiting on your reply.
 - **Single-Socket Local Daemon Architecture (`127.0.0.1:4829/mcp`).** WhatsApp's Signal multi-device ratchet allows only one live socket per linked device. BriefDesk's native Rust tray app enforces a **Windows Named Mutex** (`Local\BriefDeskSingleInstance`), supervises one local Node 24 engine bound to a **Windows Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and lets any number of VS Code, Claude Code, and Codex sessions query the same live cache in `< 150 ms`.
-- **Strictly Read-Only by Construction (Defense in Depth).** Hard-coded read-only command allow-list in the `gws` adapter (shell-free `execFile` invoking native `gws.exe`; blocks `+send`, `+reply`, `+insert`, `delete`, `modify`, `trash`) and passive-only Baileys event listeners (zero `sendMessage`, `chatModify`, or `readMessages` calls).
+- **Safe WhatsApp File Downloads & Recall (`download_whatsapp_media` + `list_downloaded_files`).** Downloads documents, PDFs, images, voice notes, and videos on demand into `%LOCALAPPDATA%\BriefDesk\downloads\<chat>\` with strict path-traversal protection, 50 MB size cap, automatic `.download` quarantine for executable extensions, SHA-256 hashing, and SQLite indexing so Claude/Codex can recall files later.
+- **Guarded Two-Step WhatsApp Replies, Duplicate-Name Check & Permanent Send Blocklist.**
+  - **Duplicate-Name Disambiguation:** If multiple contacts share a name (e.g. two "Rahul"s), `prepare_whatsapp_send` refuses to guess and returns every candidate (full name, phone/JID, DM vs Group, last message preview) so Claude asks you which person you meant.
+  - **Server-Enforced Two-Step Confirmation:** `prepare_whatsapp_send` creates a single-use 5-minute draft (`draft_id` + `confirmation_code`) and stops so Claude asks you explicitly before calling `confirm_whatsapp_send` (`user_confirmed: true`).
+  - **Block ALL Groups by Default + Human-Only Send Blocklist:** Sending to WhatsApp groups is blocked by default until you explicitly opt in a specific group in BriefDesk's desktop UI, and any person or group on your Send Blocklist can never be messaged via MCP (Claude has zero tool to unblock anyone). Every send attempt is logged to a local audit trail.
+- **Strictly Read-Only Google Workspace (`gws` CLI).** Hard-coded read-only command allow-list in the `gws` adapter (shell-free `execFile` invoking native `gws.exe`; blocks `+send`, `+reply`, `+insert`, `delete`, `modify`, `trash`).
 - **One-Click VS Code Wiring & Distributable Skill Pack.** Registers BriefDesk's Bearer-authenticated Streamable HTTP MCP server into **Claude Code** (`claude mcp add`) and **OpenAI Codex** (surgical `~/.codex/config.toml` update with automatic `config.toml.briefdesk.bak` backup, preserving all existing tables and `[[array]]` sections), installs `/today`, `/pending`, `/brief`, and `briefdesk`, and exports a 100% PII-free `briefdesk-skill-bundle/` folder ready to share with teammates.
 - **Graceful Partial Degradation.** If WhatsApp is unlinked or `gws` needs re-auth, unified tools still succeed with live data from the healthy source plus an actionable `source_status` hint.
 
@@ -85,9 +90,9 @@ Click **Wire Both (Claude Code + Codex)** on the **VS Code & Skills** tab, reloa
 
 Want to share just the skill pack with teammates? Click **Export Skill Bundle...** or run `.\scripts\install-skill.ps1`.
 
-## Unified Read-Only MCP Tools
+## Unified MCP Tools (15 Tools)
 
-All 8 tools are exposed over Streamable HTTP at `http://127.0.0.1:4829/mcp` (plus a lightweight stdio proxy shim `packages/engine/dist/mcp-stdio.js` for stdio-only MCP clients):
+All 15 tools (8 read-only Workspace/WhatsApp tools + 7 guarded WhatsApp contact, blocklist, safe-download, and confirmation-gated send tools) are exposed over Streamable HTTP at `http://127.0.0.1:4829/mcp` (plus a lightweight stdio proxy shim `packages/engine/dist/mcp-stdio.js` for stdio-only MCP clients):
 
 | Tool | Purpose |
 | --- | --- |
@@ -97,8 +102,15 @@ All 8 tools are exposed over Streamable HTTP at `http://127.0.0.1:4829/mcp` (plu
 | `list_unread_emails` | Unread Gmail triage (`sender`, `subject`, `date`, `labels`, `id`) |
 | `read_email` | Plain-text body & headers for a single `message_id` (`body_text` + HTML fallback, capped cleanly for LLM context) |
 | `list_whatsapp_unread` | Unread WhatsApp chats separated into Direct Messages vs Groups with recent messages |
-| `read_whatsapp_chat` | Recent message history for a contact or group by partial name or full JID |
+| `read_whatsapp_chat` | Recent message history for a contact or group by partial name or full JID (includes message IDs and attachment metadata) |
 | `search_workspace` | Unified read-only search across Gmail, local WhatsApp FTS5 cache, and upcoming Calendar |
+| `search_whatsapp_contacts` | Search all matching WhatsApp people & groups with disambiguation details and send-policy status |
+| `get_whatsapp_group_info` | Read group subject, member count, description, and whether sending is allowed or blocked |
+| `list_send_blocklist` | Read-only view of all blocked people/groups and the Block-All-Groups-by-Default toggle (human-only edits in GUI) |
+| `download_whatsapp_media` | Download an attachment (`message_id`) into `%LOCALAPPDATA%\BriefDesk\downloads\` (sanitized, 50 MB cap, `.download` quarantine on executables) |
+| `list_downloaded_files` | Recall previously downloaded WhatsApp files by filename, chat name, or recency |
+| `prepare_whatsapp_send` | **Step 1 of 2:** Disambiguates duplicate names, enforces Send Blocklist & group default block, returns a single-use 5-minute draft for user confirmation |
+| `confirm_whatsapp_send` | **Step 2 of 2:** Sends the approved draft only when `user_confirmed: true` + matching `draft_id` & `confirmation_code`, re-checking blocklist + audit log |
 
 ## Install
 

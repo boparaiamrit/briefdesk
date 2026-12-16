@@ -2,14 +2,35 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { BriefAggregator } from "./brief.js";
 import { GwsAdapter } from "./gws.js";
-import { BriefStore } from "./store.js";
+import { SendDraftManager } from "./safe-actions.js";
+import { BriefStore, type DownloadedFileRecord } from "./store.js";
 import type { WaStatusSnapshot } from "./whatsapp.js";
 
 export interface McpDeps {
   gws: GwsAdapter;
   store: BriefStore;
   aggregator: BriefAggregator;
+  draftManager: SendDraftManager;
+  downloadsDir: string;
   getWaStatus: () => WaStatusSnapshot;
+  sendWhatsAppText: (
+    jid: string,
+    text: string,
+    quotedMessageId?: string,
+  ) => Promise<{ messageId?: string }>;
+  downloadWhatsAppMedia: (
+    chatQueryOrJid: string,
+    messageId: string,
+    downloadsRoot: string,
+  ) => Promise<{ record: DownloadedFileRecord; recalledFromCache: boolean }>;
+  getWhatsAppGroupInfo: (chatQueryOrJid: string) => Promise<{
+    jid: string;
+    subject: string;
+    description: string;
+    participantCount: number;
+    sendAllowed: boolean;
+    blockReason?: string;
+  }>;
 }
 
 function jsonText(payload: unknown) {
@@ -155,7 +176,7 @@ export function createBriefMcpServer(deps: McpDeps): McpServer {
 
   server.tool(
     "read_whatsapp_chat",
-    "Read-only recent message history for a specific WhatsApp contact or group by chat name or JID.",
+    "Read-only recent message history for a specific WhatsApp contact or group by chat name or JID. Includes message IDs and media attachment metadata for download_whatsapp_media.",
     {
       chat: z.string().min(1).describe("Contact/group name (partial match supported) or full WhatsApp JID"),
       limit: z.number().int().min(1).max(100).optional().describe("Number of recent messages to return (default 25)"),
@@ -167,13 +188,133 @@ export function createBriefMcpServer(deps: McpDeps): McpServer {
         whatsapp_state: wa.state,
         chat: result.chat,
         messages: result.messages.map((m) => ({
+          id: m.id,
           sender: m.senderName,
           body: m.body,
           msgType: m.msgType,
           fromMe: m.fromMe,
           ts: m.ts,
+          hasMedia: Boolean(m.mediaJson),
+          ...(m.fileName ? { fileName: m.fileName } : {}),
+          ...(m.mimeType ? { mimeType: m.mimeType } : {}),
+          ...(m.fileSize ? { fileSize: m.fileSize } : {}),
         })),
       });
+    },
+  );
+
+  server.tool(
+    "search_whatsapp_contacts",
+    "Search WhatsApp contacts, DMs, and groups by name or phone number. Use to disambiguate people with similar names and inspect whether sending is allowed or blocked.",
+    {
+      query: z.string().min(1).describe("Contact name, group title, phone digits, or JID"),
+      limit: z.number().int().min(1).max(30).optional().describe("Max matches (default 15)"),
+    },
+    async ({ query, limit }) => {
+      const matches = deps.store.findRecipientsByQuery(query, limit ?? 15);
+      return jsonText({
+        query,
+        count: matches.length,
+        matches,
+      });
+    },
+  );
+
+  server.tool(
+    "get_whatsapp_group_info",
+    "Read-only WhatsApp group metadata (subject, description, participant count, and whether sending is allowed or blocked).",
+    {
+      group: z.string().min(1).describe("Group name or @g.us JID"),
+    },
+    async ({ group }) => {
+      const info = await deps.getWhatsAppGroupInfo(group);
+      return jsonText(info);
+    },
+  );
+
+  server.tool(
+    "list_send_blocklist",
+    "Read-only list of all WhatsApp people and groups on your BriefDesk Send Blocklist plus the global Block-All-Groups default setting. Only the human in the BriefDesk desktop app can modify this list.",
+    {},
+    async () => {
+      return jsonText({
+        blockAllGroupsDefault: deps.store.getBlockAllGroupsDefault(),
+        blocklist: deps.store.listSendBlocklist(),
+        note: "Blocked people and groups can never be messaged via MCP. Changes are only permitted inside the BriefDesk desktop app.",
+      });
+    },
+  );
+
+  server.tool(
+    "download_whatsapp_media",
+    "Download a WhatsApp document, PDF, image, voice note, or video into BriefDesk's sandboxed safe downloads folder and index it for later recall. Executable extensions are automatically quarantined with .download.",
+    {
+      message_id: z.string().min(1).describe("WhatsApp message ID from read_whatsapp_chat"),
+      chat: z.string().optional().describe("Optional chat name or JID to narrow lookup"),
+    },
+    async ({ message_id, chat }) => {
+      const result = await deps.downloadWhatsAppMedia(chat ?? "", message_id, deps.downloadsDir);
+      return jsonText({
+        ok: true,
+        recalledFromCache: result.recalledFromCache,
+        downloadsDir: deps.downloadsDir,
+        file: result.record,
+      });
+    },
+  );
+
+  server.tool(
+    "list_downloaded_files",
+    "Recall previously downloaded WhatsApp files stored in BriefDesk's safe downloads folder by filename, chat name, or recency.",
+    {
+      query: z.string().optional().describe("Optional filename, MIME type, or keyword filter"),
+      chat: z.string().optional().describe("Optional sender/chat name filter"),
+      limit: z.number().int().min(1).max(50).optional().describe("Max files to return (default 25)"),
+    },
+    async ({ query, chat, limit }) => {
+      const files = deps.store.listDownloadedFiles({ query, chat, limit: limit ?? 25 });
+      return jsonText({
+        downloadsDir: deps.downloadsDir,
+        count: files.length,
+        files,
+      });
+    },
+  );
+
+  server.tool(
+    "prepare_whatsapp_send",
+    "STEP 1 OF 2 to send a WhatsApp reply. Checks for duplicate names (refuses to guess if multiple contacts match), enforces the Send Blocklist and Block-All-Groups safety default, and returns a single-use 5-minute draft_id + confirmation_code. You MUST ask the user to explicitly confirm the exact recipient and message before calling confirm_whatsapp_send.",
+    {
+      recipient: z.string().min(1).describe("Recipient name, phone number, or exact JID"),
+      message: z.string().min(1).max(4000).describe("Exact plain-text WhatsApp message to prepare"),
+      quoted_message_id: z.string().optional().describe("Optional message ID to reply to (threaded reply)"),
+    },
+    async ({ recipient, message, quoted_message_id }) => {
+      const prep = deps.draftManager.prepareSend({
+        recipient,
+        message,
+        quotedMessageId: quoted_message_id,
+      });
+      return jsonText(prep);
+    },
+  );
+
+  server.tool(
+    "confirm_whatsapp_send",
+    "STEP 2 OF 2 to send a WhatsApp message. ONLY call this AFTER showing the recipient name, phone/group, and exact message to the user and receiving their explicit Yes/Confirm reply. Re-checks the Send Blocklist before sending.",
+    {
+      draft_id: z.string().min(1).describe("draft_id returned by prepare_whatsapp_send"),
+      confirmation_code: z.string().min(1).describe("confirmation_code returned by prepare_whatsapp_send"),
+      user_confirmed: z.boolean().describe("Must be true ONLY after the user explicitly confirmed sending this exact message"),
+    },
+    async ({ draft_id, confirmation_code, user_confirmed }) => {
+      const res = await deps.draftManager.confirmSend({
+        draftId: draft_id,
+        confirmationCode: confirmation_code,
+        userConfirmed: user_confirmed,
+        sender: deps.sendWhatsAppText,
+      });
+      return jsonText(res);
     },
   );
 

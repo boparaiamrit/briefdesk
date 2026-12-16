@@ -154,6 +154,18 @@ describe("BriefDesk Unified Read-Only MCP & Control Server", () => {
       unlinkAndWipe: async () => {
         store.wipe();
       },
+      sendTextMessage: async (jid: string, text: string) => ({ messageId: `sent-${jid}-${text.length}` }),
+      downloadMediaToSafeFolder: async () => {
+        throw new Error("no media in stub");
+      },
+      getGroupInfo: async (group: string) => ({
+        jid: group,
+        subject: "Noisy Memes",
+        description: "",
+        participantCount: 12,
+        sendAllowed: false,
+        blockReason: "Blocked by default",
+      }),
       on: () => fakeWa,
       off: () => fakeWa,
     };
@@ -178,20 +190,51 @@ describe("BriefDesk Unified Read-Only MCP & Control Server", () => {
       const badMcp = await mcpRpc(started.url, "wrong-token", "tools/list");
       expect(badMcp.status).toBe(401);
 
-      // 2. Authenticated tools/list exposes exactly the 8 read-only tools
+      // 2. Authenticated tools/list exposes all 15 tools (strictly read-only GWS + guarded WhatsApp, zero unblock tool)
       const listRes = await mcpRpc(started.url, token, "tools/list");
       expect(listRes.status).toBe(200);
       const toolNames = (listRes.body.result.tools as Array<{ name: string }>).map((t) => t.name).sort();
       expect(toolNames).toEqual([
+        "confirm_whatsapp_send",
+        "download_whatsapp_media",
         "get_pending_notifications",
         "get_today_brief",
+        "get_whatsapp_group_info",
         "list_calendar_events",
+        "list_downloaded_files",
+        "list_send_blocklist",
         "list_unread_emails",
         "list_whatsapp_unread",
+        "prepare_whatsapp_send",
         "read_email",
         "read_whatsapp_chat",
+        "search_whatsapp_contacts",
         "search_workspace",
       ]);
+
+      // 2b. Verify two-step MCP send workflow & group default block over live HTTP
+      const blockedGroupPrep = await mcpRpc(started.url, token, "tools/call", {
+        name: "prepare_whatsapp_send",
+        arguments: { recipient: "memes@g.us", message: "Hello group" },
+      });
+      expect(JSON.parse(blockedGroupPrep.body.result.content[0].text).status).toBe("blocked");
+
+      const dmPrep = await mcpRpc(started.url, token, "tools/call", {
+        name: "prepare_whatsapp_send",
+        arguments: { recipient: "Alice", message: "Checking release notes now" },
+      });
+      const dmDraft = JSON.parse(dmPrep.body.result.content[0].text);
+      expect(dmDraft.status).toBe("confirmation_required");
+
+      const dmConfirm = await mcpRpc(started.url, token, "tools/call", {
+        name: "confirm_whatsapp_send",
+        arguments: {
+          draft_id: dmDraft.draft_id,
+          confirmation_code: dmDraft.confirmation_code,
+          user_confirmed: true,
+        },
+      });
+      expect(JSON.parse(dmConfirm.body.result.content[0].text).ok).toBe(true);
 
       // 3. Review Focus #4: Graceful degradation when WhatsApp is disconnected
       const briefRes = await mcpRpc(started.url, token, "tools/call", {

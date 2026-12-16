@@ -185,7 +185,76 @@ pub struct ChatItem {
     pub is_group: bool,
     pub unread_count: u64,
     pub muted_in_brief: bool,
+    #[serde(default)]
+    pub send_blocked: bool,
+    #[serde(default)]
+    pub group_send_allowed: bool,
     pub last_message_ts: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendBlocklistEntry {
+    pub jid: String,
+    pub name: String,
+    pub is_group: bool,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedFileItem {
+    pub id: u64,
+    pub chat_jid: String,
+    pub chat_name: String,
+    pub message_id: String,
+    pub file_name: String,
+    pub saved_path: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub warning: String,
+    #[serde(default)]
+    pub downloaded_at: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendAuditItem {
+    pub id: u64,
+    pub recipient_jid: String,
+    pub recipient_name: String,
+    pub is_group: bool,
+    pub body: String,
+    pub status: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaGuardrailsState {
+    #[serde(default = "default_true")]
+    pub block_all_groups_default: bool,
+    #[serde(default)]
+    pub blocklist: Vec<SendBlocklistEntry>,
+    #[serde(default)]
+    pub downloads: Vec<DownloadedFileItem>,
+    #[serde(default)]
+    pub audit_log: Vec<SendAuditItem>,
+    #[serde(default)]
+    pub downloads_dir: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -607,6 +676,61 @@ pub fn set_chat_muted(port: u16, jid: &str, muted: bool) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("Mute toggle failed ({})", res.status()))
+    }
+}
+
+pub fn fetch_guardrails(port: u16) -> Result<WaGuardrailsState, String> {
+    let auth = auth_header()?;
+    let res = http_client(6)
+        .get(format!("http://127.0.0.1:{port}/api/whatsapp/guardrails"))
+        .header("Authorization", auth)
+        .send()
+        .map_err(|e| e.to_string())?;
+    res.json::<WaGuardrailsState>().map_err(|e| e.to_string())
+}
+
+pub fn set_block_all_groups_default(port: u16, enabled: bool) -> Result<(), String> {
+    let auth = auth_header()?;
+    let res = http_client(6)
+        .post(format!("http://127.0.0.1:{port}/api/whatsapp/block-groups-default"))
+        .header("Authorization", auth)
+        .json(&serde_json::json!({ "enabled": enabled }))
+        .send()
+        .map_err(|e| e.to_string())?;
+    if res.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("Failed updating group send policy ({})", res.status()))
+    }
+}
+
+pub fn set_send_blocked(port: u16, jid: &str, name: &str, blocked: bool) -> Result<(), String> {
+    let auth = auth_header()?;
+    let res = http_client(6)
+        .post(format!("http://127.0.0.1:{port}/api/whatsapp/send-block"))
+        .header("Authorization", auth)
+        .json(&serde_json::json!({ "jid": jid, "name": name, "blocked": blocked }))
+        .send()
+        .map_err(|e| e.to_string())?;
+    if res.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("Failed updating Send Blocklist ({})", res.status()))
+    }
+}
+
+pub fn set_group_send_allowed(port: u16, jid: &str, allowed: bool) -> Result<(), String> {
+    let auth = auth_header()?;
+    let res = http_client(6)
+        .post(format!("http://127.0.0.1:{port}/api/whatsapp/group-allow-send"))
+        .header("Authorization", auth)
+        .json(&serde_json::json!({ "jid": jid, "allowed": allowed }))
+        .send()
+        .map_err(|e| e.to_string())?;
+    if res.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("Failed updating group opt-in ({})", res.status()))
     }
 }
 

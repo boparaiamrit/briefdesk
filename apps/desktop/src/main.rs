@@ -17,7 +17,7 @@ use crate::engine::{
     BriefCalendarSection, BriefEmailsSection, BriefPreview, BriefTasksSection, BriefWaSection,
     CalendarPreviewEvent, ChatItem, EmailPreviewItem, EngineStatus, GwsAuthStatus,
     GwsVerifyResult, OnboardingPrereqs, ProbeResult, StoreStats, VsCodeAgentsStatus,
-    WaStatusSnapshot, WaUnreadPreview,
+    WaGuardrailsState, WaStatusSnapshot, WaUnreadPreview,
 };
 use crate::tray::{Tray, TrayAction, TrayMood};
 use crate::ui::{Pal, Tone};
@@ -67,6 +67,9 @@ pub enum AppAction {
     RequestPairingCode(String),
     UnlinkWhatsApp,
     ToggleChatMute { jid: String, muted: bool },
+    ToggleBlockAllGroups(bool),
+    ToggleSendBlocked { jid: String, name: String, blocked: bool },
+    ToggleGroupSendAllowed { jid: String, allowed: bool },
     WireVsCode(String),
     ExportSkillBundle,
 }
@@ -74,6 +77,7 @@ pub enum AppAction {
 pub enum WorkerEvent {
     Status(Result<EngineStatus, String>),
     Chats(Vec<ChatItem>),
+    Guardrails(WaGuardrailsState),
     Logs(Vec<String>),
     BriefPreview(Result<BriefPreview, String>),
     GwsVerify(Result<GwsVerifyResult, String>),
@@ -92,6 +96,8 @@ pub struct AppState {
     pub engine_error: Option<String>,
     pub status: Option<EngineStatus>,
     pub chats: Vec<ChatItem>,
+    pub guardrails: WaGuardrailsState,
+    pub chat_filter: String,
     pub logs: Vec<String>,
     pub preview: Option<BriefPreview>,
     pub gws_verify: Option<GwsVerifyResult>,
@@ -171,6 +177,9 @@ pub fn dispatch_action(cx: &mut App, action: AppAction) {
             if let Ok(chats) = engine::fetch_chats(port) {
                 let _ = tx.send(WorkerEvent::Chats(chats));
             }
+            if let Ok(gr) = engine::fetch_guardrails(port) {
+                let _ = tx.send(WorkerEvent::Guardrails(gr));
+            }
         }
         AppAction::RefreshLogs => {
             if let Ok(logs) = engine::fetch_logs(port) {
@@ -231,6 +240,49 @@ pub fn dispatch_action(cx: &mut App, action: AppAction) {
             let _ = tx.send(WorkerEvent::ActionDone { scope: "wa", result: res });
             if let Ok(chats) = engine::fetch_chats(port) {
                 let _ = tx.send(WorkerEvent::Chats(chats));
+            }
+        }
+        AppAction::ToggleBlockAllGroups(enabled) => {
+            let res = engine::set_block_all_groups_default(port, enabled).map(|_| {
+                if enabled {
+                    "All WhatsApp groups are now blocked from sending by default".into()
+                } else {
+                    "Global group send block disabled (per-chat blocklist still active)".into()
+                }
+            });
+            let _ = tx.send(WorkerEvent::ActionDone { scope: "wa", result: res });
+            if let Ok(gr) = engine::fetch_guardrails(port) {
+                let _ = tx.send(WorkerEvent::Guardrails(gr));
+            }
+        }
+        AppAction::ToggleSendBlocked { jid, name, blocked } => {
+            let msg = if blocked {
+                format!("Blocked sending to {name} via Claude/Codex")
+            } else {
+                format!("Removed {name} from Send Blocklist")
+            };
+            let res = engine::set_send_blocked(port, &jid, &name, blocked).map(|_| msg);
+            let _ = tx.send(WorkerEvent::ActionDone { scope: "wa", result: res });
+            if let Ok(chats) = engine::fetch_chats(port) {
+                let _ = tx.send(WorkerEvent::Chats(chats));
+            }
+            if let Ok(gr) = engine::fetch_guardrails(port) {
+                let _ = tx.send(WorkerEvent::Guardrails(gr));
+            }
+        }
+        AppAction::ToggleGroupSendAllowed { jid, allowed } => {
+            let msg = if allowed {
+                "Enabled sending to this specific WhatsApp group".into()
+            } else {
+                "Revoked sending permission for this WhatsApp group".into()
+            };
+            let res = engine::set_group_send_allowed(port, &jid, allowed).map(|_| msg);
+            let _ = tx.send(WorkerEvent::ActionDone { scope: "wa", result: res });
+            if let Ok(chats) = engine::fetch_chats(port) {
+                let _ = tx.send(WorkerEvent::Chats(chats));
+            }
+            if let Ok(gr) = engine::fetch_guardrails(port) {
+                let _ = tx.send(WorkerEvent::Guardrails(gr));
             }
         }
         AppAction::WireVsCode(target) => {
@@ -332,6 +384,8 @@ impl Render for MainView {
                 let snap_cfg = st.cfg.clone();
                 let snap_status = st.status.clone();
                 let snap_chats = st.chats.clone();
+                let snap_guardrails = st.guardrails.clone();
+                let snap_chat_filter = st.chat_filter.clone();
                 let snap_phone = st.phone_input.clone();
                 let snap_busy_wa = st.busy_wa;
                 let mut temp_dummy = AppState {
@@ -343,6 +397,8 @@ impl Render for MainView {
                     engine_error: st.engine_error.clone(),
                     status: snap_status,
                     chats: snap_chats,
+                    guardrails: snap_guardrails,
+                    chat_filter: snap_chat_filter,
                     logs: Vec::new(),
                     preview: None,
                     gws_verify: None,
@@ -621,6 +677,9 @@ fn start_ui_loop(cx: &mut App) {
                         },
                         WorkerEvent::Chats(chats) => {
                             cx.global_mut::<AppState>().chats = chats;
+                        }
+                        WorkerEvent::Guardrails(gr) => {
+                            cx.global_mut::<AppState>().guardrails = gr;
                         }
                         WorkerEvent::Logs(logs) => {
                             cx.global_mut::<AppState>().logs = logs;
@@ -985,6 +1044,12 @@ fn main() {
                 engine_error: initial_engine_err,
                 status,
                 chats,
+                guardrails: WaGuardrailsState {
+                    block_all_groups_default: true,
+                    downloads_dir: config::data_dir().join("downloads").to_string_lossy().to_string(),
+                    ..Default::default()
+                },
+                chat_filter: String::new(),
                 logs,
                 preview,
                 gws_verify,

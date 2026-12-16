@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
@@ -5,12 +6,15 @@ import { Boom } from "@hapi/boom";
 import makeWASocket, {
   Browsers,
   DisconnectReason,
+  downloadMediaMessage,
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
+  type WAMessage,
   type WASocket,
 } from "@whiskeysockets/baileys";
 import pino from "pino";
-import { BriefStore, type StoreStats } from "./store.js";
+import { MAX_DOWNLOAD_BYTES, resolveSafeDownloadPath } from "./safe-actions.js";
+import { BriefStore, type DownloadedFileRecord, type StoreStats } from "./store.js";
 
 export type WaConnectionState =
   | "disconnected"
@@ -123,6 +127,40 @@ function unwrapMessagePayload(raw: Record<string, unknown>): Record<string, unkn
     }
   }
   return current;
+}
+
+export function extractMediaMeta(rawMsg: unknown): {
+  hasMedia: boolean;
+  fileName?: string;
+  mimeType?: string;
+  fileSize?: number;
+} {
+  if (!rawMsg || typeof rawMsg !== "object") return { hasMedia: false };
+  const msg = unwrapMessagePayload(rawMsg as Record<string, unknown>);
+  const mediaObj =
+    (msg.documentMessage as Record<string, unknown> | undefined) ??
+    (msg.imageMessage as Record<string, unknown> | undefined) ??
+    (msg.videoMessage as Record<string, unknown> | undefined) ??
+    (msg.audioMessage as Record<string, unknown> | undefined) ??
+    (msg.stickerMessage as Record<string, unknown> | undefined);
+  if (!mediaObj) return { hasMedia: false };
+  const fileName =
+    typeof mediaObj.fileName === "string"
+      ? mediaObj.fileName
+      : typeof mediaObj.title === "string"
+        ? mediaObj.title
+        : undefined;
+  const mimeType = typeof mediaObj.mimetype === "string" ? mediaObj.mimetype : undefined;
+  const rawLen = mediaObj.fileLength;
+  const fileSize =
+    typeof rawLen === "number"
+      ? rawLen
+      : typeof rawLen === "bigint"
+        ? Number(rawLen)
+        : rawLen && typeof rawLen === "object" && "low" in rawLen
+          ? Number((rawLen as { low: number }).low)
+          : undefined;
+  return { hasMedia: true, fileName, mimeType, fileSize };
 }
 
 export function normalizeWhatsAppMessage(
@@ -551,6 +589,16 @@ export class WhatsAppHolder extends EventEmitter {
       : pushName || this.store.resolveDisplayName(senderJid);
     const ts = toUnixSeconds(m.messageTimestamp);
 
+    const mediaMeta = extractMediaMeta(m.message);
+    let mediaJson = "";
+    if (mediaMeta.hasMedia) {
+      try {
+        mediaJson = JSON.stringify({ key: m.key, message: m.message });
+      } catch {
+        mediaJson = "";
+      }
+    }
+
     const inserted = this.store.upsertMessage({
       id: msgId,
       chatJid,
@@ -561,6 +609,10 @@ export class WhatsAppHolder extends EventEmitter {
       fromMe,
       ts,
       isUnread: isLiveNotify && !fromMe,
+      mediaJson,
+      fileName: mediaMeta.fileName,
+      mimeType: mediaMeta.mimeType,
+      fileSize: mediaMeta.fileSize,
     });
 
     if (inserted && isLiveNotify && !fromMe) {
@@ -687,5 +739,168 @@ export class WhatsAppHolder extends EventEmitter {
       this.reconnectTimer = null;
     }
     this.teardownSocket();
+  }
+
+  /**
+   * Defense-in-depth guarded send: re-checks BriefStore send policy/blocklist
+   * directly inside WhatsAppHolder before transmitting on Baileys.
+   */
+  async sendTextMessage(
+    jid: string,
+    text: string,
+    quotedMessageId?: string,
+  ): Promise<{ messageId?: string }> {
+    const policy = this.store.isSendAllowed(jid);
+    if (!policy.allowed) {
+      throw new Error(policy.reason ?? "Recipient is blocked from sending in BriefDesk.");
+    }
+    if (!this.sock || this.state !== "connected") {
+      throw new Error("WhatsApp Linked Device is not connected right now.");
+    }
+
+    let quoted: WAMessage | undefined;
+    if (quotedMessageId) {
+      const orig = this.store.getMessageMediaMeta(jid, quotedMessageId);
+      if (orig?.mediaJson) {
+        try {
+          quoted = JSON.parse(orig.mediaJson) as WAMessage;
+        } catch {
+          // fallback without quoted payload
+        }
+      }
+    }
+
+    const sent = await this.sock.sendMessage(
+      jid,
+      { text },
+      quoted ? { quoted } : undefined,
+    );
+    const sentId = sent?.key?.id ?? `sent_${Date.now()}`;
+    const nowSec = Math.floor(Date.now() / 1000);
+    this.store.upsertMessage({
+      id: sentId,
+      chatJid: jid,
+      senderJid: this.selfJid || "me",
+      senderName: "Me",
+      body: text,
+      msgType: "text",
+      fromMe: true,
+      ts: nowSec,
+      isUnread: false,
+    });
+    this.log(`Sent confirmed WhatsApp message to ${this.store.resolveDisplayName(jid)}.`);
+    return { messageId: sentId };
+  }
+
+  async downloadMediaToSafeFolder(
+    chatQueryOrJid: string,
+    messageId: string,
+    downloadsRoot: string,
+  ): Promise<{ record: DownloadedFileRecord; recalledFromCache: boolean }> {
+    let targetChatJid = "";
+    if (chatQueryOrJid.trim()) {
+      const resolved = this.store.readChatMessages(chatQueryOrJid, 1);
+      targetChatJid = resolved.chat?.jid ?? (chatQueryOrJid.includes("@") ? chatQueryOrJid.trim() : "");
+    }
+
+    const meta = this.store.getMessageMediaMeta(targetChatJid, messageId.trim());
+    if (!meta) {
+      throw new Error(`Message "${messageId}" not found in local WhatsApp cache.`);
+    }
+
+    // Recall already-downloaded file cleanly if it still exists on disk
+    const existing = this.store.getDownloadedFileByMessage(meta.chatJid, meta.id);
+    if (existing && fs.existsSync(existing.savedPath)) {
+      return { record: existing, recalledFromCache: true };
+    }
+
+    if (!meta.mediaJson) {
+      throw new Error(
+        `Message "${messageId}" has no cached media descriptor (only messages synced after BriefDesk v0.2.0 or live incoming media carry downloadable keys).`,
+      );
+    }
+    if (meta.fileSize > MAX_DOWNLOAD_BYTES) {
+      throw new Error(
+        `Attachment exceeds BriefDesk's ${Math.round(MAX_DOWNLOAD_BYTES / (1024 * 1024))} MB safety limit.`,
+      );
+    }
+    if (!this.sock || this.state !== "connected") {
+      throw new Error("WhatsApp Linked Device must be connected to download media.");
+    }
+
+    const rawMsg = JSON.parse(meta.mediaJson) as WAMessage;
+    const buffer = await downloadMediaMessage(
+      rawMsg,
+      "buffer",
+      {},
+      {
+        logger: pino({ level: "silent" }) as any,
+        reuploadRequest: this.sock.updateMediaMessage,
+      },
+    );
+
+    if (buffer.byteLength > MAX_DOWNLOAD_BYTES) {
+      throw new Error("Downloaded media exceeded 50 MB safety limit and was discarded.");
+    }
+
+    const dest = resolveSafeDownloadPath(
+      downloadsRoot,
+      meta.chatName,
+      meta.id,
+      meta.fileName || undefined,
+      meta.mimeType || undefined,
+    );
+    fs.mkdirSync(path.dirname(dest.fullPath), { recursive: true });
+    fs.writeFileSync(dest.fullPath, buffer);
+
+    const sha256 = crypto.createHash("sha256").update(buffer).digest("hex");
+    const record = this.store.recordDownloadedFile({
+      chatJid: meta.chatJid,
+      chatName: meta.chatName,
+      messageId: meta.id,
+      fileName: dest.safeName,
+      savedPath: dest.fullPath,
+      mimeType: meta.mimeType || "application/octet-stream",
+      sizeBytes: buffer.byteLength,
+      sha256,
+      warning: dest.warning,
+    });
+    this.log(`Downloaded WhatsApp media -> ${dest.fullPath} (${buffer.byteLength} bytes)`);
+    return { record, recalledFromCache: false };
+  }
+
+  async getGroupInfo(chatQueryOrJid: string): Promise<{
+    jid: string;
+    subject: string;
+    description: string;
+    participantCount: number;
+    sendAllowed: boolean;
+    blockReason?: string;
+  }> {
+    const resolved = this.store.readChatMessages(chatQueryOrJid, 1);
+    const jid = resolved.chat?.jid ?? chatQueryOrJid.trim();
+    if (!jid.endsWith("@g.us")) {
+      throw new Error(`"${chatQueryOrJid}" does not resolve to a WhatsApp group (@g.us).`);
+    }
+    const policy = this.store.isSendAllowed(jid, true);
+    if (!this.sock || this.state !== "connected") {
+      return {
+        jid,
+        subject: resolved.chat?.name || jid,
+        description: "",
+        participantCount: 0,
+        sendAllowed: policy.allowed,
+        blockReason: policy.reason,
+      };
+    }
+    const meta = await this.sock.groupMetadata(jid);
+    return {
+      jid,
+      subject: meta.subject || resolved.chat?.name || jid,
+      description: meta.desc || "",
+      participantCount: meta.participants?.length ?? 0,
+      sendAllowed: policy.allowed,
+      blockReason: policy.reason,
+    };
   }
 }

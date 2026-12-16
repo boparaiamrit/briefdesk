@@ -577,6 +577,18 @@ pub fn render_whatsapp(
         }),
     );
 
+    let chat_filter_state = ui::text_input(
+        window,
+        cx,
+        "wa-chat-filter",
+        &st.chat_filter,
+        "Filter people or groups by name...",
+        Rc::new(|val, cx| {
+            cx.global_mut::<AppState>().chat_filter = val;
+            cx.refresh_windows();
+        }),
+    );
+
     let mut root = div()
         .w_full()
         .min_w(px(0.))
@@ -698,25 +710,45 @@ pub fn render_whatsapp(
                 ),
         );
 
-        // Group noise filter list
-        let groups: Vec<_> = st.chats.iter().filter(|c| c.is_group).take(25).cloned().collect();
+        // 1. Human-Only Send Safety & Blocklist Card
+        let block_all_groups = st.guardrails.block_all_groups_default;
+        let filter_q = st.chat_filter.trim().to_ascii_lowercase();
+        let filtered_chats: Vec<_> = st
+            .chats
+            .iter()
+            .filter(|c| {
+                filter_q.is_empty()
+                    || c.name.to_ascii_lowercase().contains(&filter_q)
+                    || c.jid.to_ascii_lowercase().contains(&filter_q)
+            })
+            .take(30)
+            .cloned()
+            .collect();
+
+        let blocklist_entries = st.guardrails.blocklist.clone();
+
         root = root.child(
             ui::card(p)
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(12.))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.))
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
-                                .child(ui::h2(p, "Daily Brief Noise Filter (Groups)"))
+                                .child(ui::h2(p, "Send Safety, Blocklist & Brief Noise Filter"))
                                 .child(ui::muted(
                                     p,
-                                    "Mute noisy group chats so /today and /pending stay focused on people waiting on you.",
+                                    "Claude/Codex can NEVER send to blocked people/groups or modify this list. Every send still requires explicit confirmation.",
                                 )),
                         )
                         .child(ui::btn(
@@ -724,51 +756,320 @@ pub fn render_whatsapp(
                             "wa-refresh-chats",
                             BtnKind::Secondary,
                             Some("refresh-cw"),
-                            "Refresh Chats",
+                            "Refresh",
                             false,
                             |_, cx| dispatch_action(cx, AppAction::RefreshChats),
                         )),
                 )
-                .when(groups.is_empty(), |d| {
-                    d.child(ui::muted(p, "No group chats synced yet. New messages appear here automatically."))
-                })
-                .children(groups.into_iter().enumerate().map(|(idx, ch)| {
-                    let jid = ch.jid.clone();
-                    let next_muted = !ch.muted_in_brief;
+                .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .bg(p.surface2)
+                        .border_1()
+                        .border_color(p.line)
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child("Block ALL WhatsApp Groups from Sending by Default"),
+                                )
+                                .child(ui::muted(
+                                    p,
+                                    "When ON, Claude/Codex cannot message any group unless you explicitly allow that group below.",
+                                )),
+                        )
+                        .child(ui::btn(
+                            p,
+                            "wa-toggle-block-groups",
+                            if block_all_groups { BtnKind::Primary } else { BtnKind::Danger },
+                            Some("shield-check"),
+                            if block_all_groups { "ON · Groups Blocked" } else { "OFF · Groups Open" },
+                            false,
+                            move |_, cx| {
+                                dispatch_action(cx, AppAction::ToggleBlockAllGroups(!block_all_groups));
+                            },
+                        )),
+                )
+                .when(!blocklist_entries.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(ui::muted(
+                                p,
+                                format!("Permanently Blocked from Sending ({}):", blocklist_entries.len()),
+                            ))
+                            .children(blocklist_entries.into_iter().enumerate().map(|(i, b)| {
+                                let jid = b.jid.clone();
+                                let name = b.name.clone();
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .rounded(px(8.))
+                                    .bg(p.red_soft)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(ui::pill(
+                                                p,
+                                                Tone::Err,
+                                                if b.is_group { "Group" } else { "Person" },
+                                                false,
+                                            ))
+                                            .child(div().text_size(px(12.5)).text_color(p.text).child(b.name.clone())),
+                                    )
+                                    .child(ui::btn(
+                                        p,
+                                        &format!("wa-unblock-{i}"),
+                                        BtnKind::Secondary,
+                                        Some("x"),
+                                        "Unblock",
+                                        false,
+                                        move |_, cx| {
+                                            dispatch_action(
+                                                cx,
+                                                AppAction::ToggleSendBlocked {
+                                                    jid: jid.clone(),
+                                                    name: name.clone(),
+                                                    blocked: false,
+                                                },
+                                            );
+                                        },
+                                    ))
+                            })),
+                    )
+                })
+                .child(div().w_full().min_w(px(0.)).child(ui::input_el(&chat_filter_state)))
+                .when(filtered_chats.is_empty(), |d| {
+                    d.child(ui::muted(p, "No matching chats synced yet. Click Refresh to load your chats."))
+                })
+                .children(filtered_chats.into_iter().enumerate().map(|(idx, ch)| {
+                    let jid_mute = ch.jid.clone();
+                    let next_muted = !ch.muted_in_brief;
+                    let jid_block = ch.jid.clone();
+                    let name_block = ch.name.clone();
+                    let next_blocked = !ch.send_blocked;
+                    let jid_allow = ch.jid.clone();
+                    let next_group_allow = !ch.group_send_allowed;
+
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
                         .py(px(6.))
                         .border_t_1()
                         .border_color(p.line)
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(ui::pill(
+                                    p,
+                                    if ch.is_group { Tone::Info } else { Tone::Neutral },
+                                    if ch.is_group { "Group" } else { "DM" },
+                                    false,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .child(div().text_size(px(13.)).text_color(p.text).child(ch.name.clone()))
+                                        .child(ui::muted(p, format!("{} unread", ch.unread_count))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_none()
+                                .gap(px(6.))
+                                .when(ch.is_group && block_all_groups && !ch.send_blocked, |d| {
+                                    d.child(ui::btn(
+                                        p,
+                                        &format!("wa-grp-allow-{idx}"),
+                                        if ch.group_send_allowed { BtnKind::Primary } else { BtnKind::Secondary },
+                                        Some("check"),
+                                        if ch.group_send_allowed { "Group Send: ON" } else { "Allow Send" },
+                                        false,
+                                        move |_, cx| {
+                                            dispatch_action(
+                                                cx,
+                                                AppAction::ToggleGroupSendAllowed {
+                                                    jid: jid_allow.clone(),
+                                                    allowed: next_group_allow,
+                                                },
+                                            );
+                                        },
+                                    ))
+                                })
+                                .child(ui::btn(
+                                    p,
+                                    &format!("wa-send-block-{idx}"),
+                                    if ch.send_blocked { BtnKind::Danger } else { BtnKind::Secondary },
+                                    Some("shield-check"),
+                                    if ch.send_blocked { "Blocked" } else { "Block Send" },
+                                    false,
+                                    move |_, cx| {
+                                        dispatch_action(
+                                            cx,
+                                            AppAction::ToggleSendBlocked {
+                                                jid: jid_block.clone(),
+                                                name: name_block.clone(),
+                                                blocked: next_blocked,
+                                            },
+                                        );
+                                    },
+                                ))
+                                .when(ch.is_group, |d| {
+                                    d.child(ui::btn(
+                                        p,
+                                        &format!("wa-mute-{idx}"),
+                                        if ch.muted_in_brief { BtnKind::Secondary } else { BtnKind::Ghost },
+                                        Some(if ch.muted_in_brief { "volume-x" } else { "volume-2" }),
+                                        if ch.muted_in_brief { "Muted" } else { "In Brief" },
+                                        false,
+                                        move |_, cx| {
+                                            dispatch_action(
+                                                cx,
+                                                AppAction::ToggleChatMute {
+                                                    jid: jid_mute.clone(),
+                                                    muted: next_muted,
+                                                },
+                                            );
+                                        },
+                                    ))
+                                }),
+                        )
+                })),
+        );
+
+        // 2. Safe Downloads Folder & Sent Message Audit Log Card
+        let dl_dir_str = if st.guardrails.downloads_dir.is_empty() {
+            config::data_dir().join("downloads").to_string_lossy().to_string()
+        } else {
+            st.guardrails.downloads_dir.clone()
+        };
+        let dl_dir_open = std::path::PathBuf::from(&dl_dir_str);
+        let downloads_preview: Vec<_> = st.guardrails.downloads.iter().take(8).cloned().collect();
+        let audit_preview: Vec<_> = st.guardrails.audit_log.iter().take(8).cloned().collect();
+
+        root = root.child(
+            ui::card(p)
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
                                 .flex()
                                 .flex_col()
-                                .gap(px(1.))
-                                .child(div().text_size(px(13.)).text_color(p.text).child(ch.name.clone()))
-                                .child(ui::muted(p, format!("{} unread", ch.unread_count))),
+                                .gap(px(2.))
+                                .child(ui::h2(p, "Safe Downloads Folder & Send Audit Log"))
+                                .child(ui::muted(p, format!("Downloads folder: {dl_dir_str}"))),
                         )
                         .child(ui::btn(
                             p,
-                            &format!("wa-mute-{idx}"),
-                            if ch.muted_in_brief { BtnKind::Secondary } else { BtnKind::Ghost },
-                            Some(if ch.muted_in_brief { "volume-x" } else { "volume-2" }),
-                            if ch.muted_in_brief { "Muted in Brief" } else { "Included" },
+                            "wa-open-downloads",
+                            BtnKind::Secondary,
+                            Some("folder-open"),
+                            "Open Downloads Folder",
                             false,
-                            move |_, cx| {
-                                dispatch_action(
-                                    cx,
-                                    AppAction::ToggleChatMute {
-                                        jid: jid.clone(),
-                                        muted: next_muted,
-                                    },
-                                );
-                            },
-                        ))
-                })),
+                            move |_, _| config::open_folder(&dl_dir_open),
+                        )),
+                )
+                .when(downloads_preview.is_empty(), |d| {
+                    d.child(ui::muted(
+                        p,
+                        "No WhatsApp attachments downloaded yet. Ask Claude/Codex to download any file from a chat to save & recall it here.",
+                    ))
+                })
+                .children(downloads_preview.into_iter().map(|f| {
+                    let kb = (f.size_bytes + 1023) / 1024;
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .py(px(4.))
+                        .border_t_1()
+                        .border_color(p.line)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(12.5))
+                                .text_color(p.text)
+                                .child(format!("{} ({} · {} KB)", f.file_name, f.chat_name, kb)),
+                        )
+                        .when(!f.warning.is_empty(), |d| {
+                            d.child(ui::pill(p, Tone::Warn, "Quarantined", false))
+                        })
+                }))
+                .when(!audit_preview.is_empty(), |d| {
+                    d.child(div().h(px(1.)).bg(p.line))
+                        .child(ui::muted(p, "Recent Send Audit Log:"))
+                        .children(audit_preview.into_iter().map(|a| {
+                            let tone = if a.status == "sent" { Tone::Ok } else { Tone::Err };
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .py(px(3.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_size(px(12.))
+                                        .text_color(p.text2)
+                                        .child(format!("To {} — {}", a.recipient_name, a.body)),
+                                )
+                                .child(ui::pill(p, tone, a.status, false))
+                        }))
+                }),
         );
     } else {
         // QR Code + Phone Pairing Code linking card (cleanly centered, zero right-edge overflow)

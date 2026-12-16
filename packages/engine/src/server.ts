@@ -1,5 +1,6 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import path from "node:path";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { BriefAggregator } from "./brief.js";
 import { verifyBearerHeader, type EngineConfig } from "./config.js";
@@ -11,6 +12,7 @@ import {
   launchGwsAuthLogin,
 } from "./gws-onboarding.js";
 import { createBriefMcpServer } from "./mcp.js";
+import { SendDraftManager } from "./safe-actions.js";
 import { BriefStore } from "./store.js";
 import type { WhatsAppHolder, WaStatusSnapshot } from "./whatsapp.js";
 
@@ -26,9 +28,19 @@ export interface ServerDeps {
   store: BriefStore;
   whatsapp: Pick<
     WhatsAppHolder,
-    "getStatus" | "reconnect" | "requestPairingCode" | "unlinkAndWipe" | "on" | "off"
+    | "getStatus"
+    | "reconnect"
+    | "requestPairingCode"
+    | "unlinkAndWipe"
+    | "sendTextMessage"
+    | "downloadMediaToSafeFolder"
+    | "getGroupInfo"
+    | "on"
+    | "off"
   >;
   aggregator: BriefAggregator;
+  draftManager?: SendDraftManager;
+  downloadsDir?: string;
   vscode?: VsCodeRouteHandler;
   getLogs: () => string[];
   addLog: (line: string) => void;
@@ -68,6 +80,8 @@ async function readJsonBody(req: http.IncomingMessage): Promise<any> {
 
 export async function startControlAndMcpServer(deps: ServerDeps): Promise<StartedServer> {
   const sseClients = new Set<http.ServerResponse>();
+  const draftManager = deps.draftManager ?? new SendDraftManager(deps.store);
+  const downloadsDir = deps.downloadsDir ?? path.join(deps.config.dataDir, "downloads");
 
   const broadcastEvent = (event: string, data: unknown) => {
     const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -106,7 +120,14 @@ export async function startControlAndMcpServer(deps: ServerDeps): Promise<Starte
             gws: deps.gws,
             store: deps.store,
             aggregator: deps.aggregator,
+            draftManager,
+            downloadsDir,
             getWaStatus: () => deps.whatsapp.getStatus(),
+            sendWhatsAppText: (jid, text, quotedId) =>
+              deps.whatsapp.sendTextMessage(jid, text, quotedId),
+            downloadWhatsAppMedia: (chat, msgId, root) =>
+              deps.whatsapp.downloadMediaToSafeFolder(chat, msgId, root),
+            getWhatsAppGroupInfo: (group) => deps.whatsapp.getGroupInfo(group),
           });
           const transport = new StreamableHTTPServerTransport({
             sessionIdGenerator: undefined,
@@ -253,6 +274,65 @@ export async function startControlAndMcpServer(deps: ServerDeps): Promise<Starte
         const muted = Boolean(body.muted);
         const updated = deps.store.setChatMuted(jid, muted);
         sendJson(res, updated ? 200 : 404, { ok: updated, jid, muted });
+        return;
+      }
+
+      // --- Human-Only WhatsApp Send Guardrails, Blocklist & Safe Downloads API ---
+      if (pathname === "/api/whatsapp/guardrails" && method === "GET") {
+        sendJson(res, 200, {
+          blockAllGroupsDefault: deps.store.getBlockAllGroupsDefault(),
+          blocklist: deps.store.listSendBlocklist(),
+          downloads: deps.store.listDownloadedFiles({ limit: 40 }),
+          auditLog: deps.store.listSendAudit(30),
+          downloadsDir,
+        });
+        return;
+      }
+
+      if (pathname === "/api/whatsapp/block-groups-default" && method === "POST") {
+        const body = await readJsonBody(req);
+        const enabled = Boolean(body.enabled);
+        deps.store.setBlockAllGroupsDefault(enabled);
+        deps.addLog(
+          enabled
+            ? "Enabled Block ALL WhatsApp groups from sending by default."
+            : "Disabled global group send block (per-chat blocklist still enforced).",
+        );
+        sendJson(res, 200, { ok: true, blockAllGroupsDefault: enabled });
+        return;
+      }
+
+      if (pathname === "/api/whatsapp/send-block" && method === "POST") {
+        const body = await readJsonBody(req);
+        const jid = typeof body.jid === "string" ? body.jid.trim() : "";
+        const blocked = Boolean(body.blocked);
+        const name = typeof body.name === "string" ? body.name : undefined;
+        const reason = typeof body.reason === "string" ? body.reason : undefined;
+        if (!jid) {
+          sendJson(res, 400, { ok: false, error: "jid is required" });
+          return;
+        }
+        deps.store.setSendBlocked(jid, blocked, name, reason);
+        deps.addLog(
+          blocked
+            ? `Added ${name || jid} to WhatsApp Send Blocklist.`
+            : `Removed ${name || jid} from WhatsApp Send Blocklist.`,
+        );
+        sendJson(res, 200, { ok: true, jid, blocked });
+        return;
+      }
+
+      if (pathname === "/api/whatsapp/group-allow-send" && method === "POST") {
+        const body = await readJsonBody(req);
+        const jid = typeof body.jid === "string" ? body.jid.trim() : "";
+        const allowed = Boolean(body.allowed);
+        const updated = deps.store.setGroupSendAllowed(jid, allowed);
+        deps.addLog(
+          allowed
+            ? `Allowed sending to WhatsApp group ${jid} (explicit opt-in).`
+            : `Revoked send opt-in for WhatsApp group ${jid}.`,
+        );
+        sendJson(res, updated ? 200 : 404, { ok: updated, jid, allowed });
         return;
       }
 
