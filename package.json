@@ -1,0 +1,11 @@
+{
+  "name": "briefdesk-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "description": "BriefDesk — Standalone Windows tray app, GWS onboarding helper, WhatsApp Linked Device holder, and read-only unified MCP server + VS Code skill.",
+  "scripts": {
+    "build": "pnpm --filter @briefdesk/engine build",
+    "test": "pnpm --filter @briefdesk/engine test",
+    "dev:engine": "pnpm --filter @briefdesk/engine dev"
+  }
+}

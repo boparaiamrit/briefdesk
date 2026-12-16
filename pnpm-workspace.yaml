@@ -1,0 +1,8 @@
+packages:
+  - "packages/*"
+allowBuilds:
+  '@whiskeysockets/baileys': false
+  esbuild: true
+  protobufjs: true
+minimumReleaseAgeExclude:
+  - '@whiskeysockets/baileys@7.2.3'

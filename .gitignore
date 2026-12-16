@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+packages/engine/dist/
+target/
+release/
+
+# Local runtime state & secrets
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+wa-auth/
+auth-token
+client_secret.json
+credentials.enc
+*.log
+.env
+.env.*
+
+# OS / IDE / Superpowers scratch
+.superpowers/
+.DS_Store
+Thumbs.db
+.vscode/*.log
