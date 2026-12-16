@@ -197,4 +197,50 @@ describe("BriefStore (node:sqlite)", () => {
       store.close();
     }
   });
+
+  it("resolves @lid chat names via lid_mappings -> contacts, same-JID contact updates, message pushName, and phone fallback", () => {
+    const store = makeStore();
+    try {
+      // 1. @lid chat arrives before contact & lid mapping (gets numeric placeholder initially)
+      store.upsertChat({ jid: "280367042957481@lid", isGroup: false, unreadCount: 3, lastMessageTs: 3000 });
+      expect(store.listChats()[0].name).toBe("280367042957481");
+
+      // Contact exists under @s.whatsapp.net; lid mapping links @lid -> @s.whatsapp.net
+      store.upsertContact("919876543210@s.whatsapp.net", "Rohan Sharma", "Rohan", "919876543210");
+      store.upsertLidMapping("280367042957481@lid", "919876543210@s.whatsapp.net");
+
+      // 2. Same-JID numeric placeholder upgraded when contact arrives later (fixes Bug #1)
+      store.upsertChat({ jid: "911111111111@s.whatsapp.net", isGroup: false, lastMessageTs: 2000 });
+      store.upsertContact("911111111111@s.whatsapp.net", "Priya Nair");
+
+      // 3. @lid chat with no saved contact but incoming pushName in messages
+      store.upsertChat({ jid: "64133055647786@lid", isGroup: false, lastMessageTs: 1500 });
+      store.upsertMessage({
+        id: "m-push",
+        chatJid: "64133055647786@lid",
+        senderJid: "64133055647786@lid",
+        senderName: "Ananya Kapoor",
+        body: "Hello!",
+        msgType: "text",
+        fromMe: false,
+        ts: 1500,
+        isUnread: true,
+      });
+
+      // 4. @lid chat mapped to phone number only (no name anywhere -> shows +phone instead of raw LID)
+      store.upsertChat({ jid: "999888777666555@lid", isGroup: false, lastMessageTs: 1000 });
+      store.upsertLidMapping("999888777666555@lid", "919900112233@s.whatsapp.net");
+
+      store.backfillChatNames();
+
+      const chats = new Map(store.listChats().map((c) => [c.jid, c]));
+      expect(chats.get("280367042957481@lid")?.name).toBe("Rohan Sharma");
+      expect(chats.get("280367042957481@lid")?.phone).toBe("+919876543210");
+      expect(chats.get("911111111111@s.whatsapp.net")?.name).toBe("Priya Nair");
+      expect(chats.get("64133055647786@lid")?.name).toBe("Ananya Kapoor");
+      expect(chats.get("999888777666555@lid")?.name).toBe("+919900112233");
+    } finally {
+      store.close();
+    }
+  });
 });

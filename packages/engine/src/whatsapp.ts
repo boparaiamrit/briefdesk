@@ -14,7 +14,7 @@ import makeWASocket, {
 } from "@whiskeysockets/baileys";
 import pino from "pino";
 import { MAX_DOWNLOAD_BYTES, resolveSafeDownloadPath } from "./safe-actions.js";
-import { BriefStore, type DownloadedFileRecord, type StoreStats } from "./store.js";
+import { BriefStore, isPlaceholderName, type DownloadedFileRecord, type StoreStats } from "./store.js";
 
 export type WaConnectionState =
   | "disconnected"
@@ -304,6 +304,66 @@ export class WhatsAppHolder extends EventEmitter {
     this.emitUpdate();
   }
 
+  private ingestContact(c: {
+    id?: string | null;
+    lid?: string | null;
+    phoneNumber?: string | null;
+    name?: string | null;
+    verifiedName?: string | null;
+    notify?: string | null;
+  }): void {
+    const bestName = (c.name || c.verifiedName || "").trim() || undefined;
+    const notify = c.notify?.trim() || undefined;
+    const phone = c.phoneNumber?.trim() || undefined;
+    if (c.id && !isIgnorableJid(c.id)) {
+      this.store.upsertContact(c.id, bestName, notify, phone);
+    }
+    if (c.lid && !isIgnorableJid(c.lid)) {
+      this.store.upsertContact(c.lid, bestName, notify, phone);
+      if (phone) {
+        this.store.upsertLidMapping(c.lid, phone);
+      } else if (c.id && c.id.endsWith("@s.whatsapp.net")) {
+        this.store.upsertLidMapping(c.lid, c.id);
+      }
+    }
+    if (c.id && c.id.endsWith("@lid") && phone) {
+      this.store.upsertLidMapping(c.id, phone);
+    }
+  }
+
+  /**
+   * Imports persisted Baileys v7 LID <-> Phone Number mappings from wa-auth/lid-mapping-*_reverse.json
+   * and immediately upgrades @lid chats from raw numeric IDs to saved contact names / phone numbers.
+   */
+  importLidMappingsFromAuthDir(): { mapped: number; updatedChats: number } {
+    if (!fs.existsSync(this.authDir)) return { mapped: 0, updatedChats: 0 };
+    let mapped = 0;
+    try {
+      const files = fs.readdirSync(this.authDir);
+      for (const file of files) {
+        const m = /^lid-mapping-(\d+)_reverse\.json$/.exec(file);
+        if (!m) continue;
+        try {
+          const raw = fs.readFileSync(path.join(this.authDir, file), "utf8");
+          const pn = JSON.parse(raw);
+          if (typeof pn === "string" && pn.trim()) {
+            this.store.upsertLidMapping(`${m[1]}@lid`, pn);
+            mapped++;
+          }
+        } catch {
+          // skip malformed mapping file
+        }
+      }
+    } catch {
+      // ignore read errors
+    }
+    const updatedChats = this.store.backfillChatNames();
+    if (mapped > 0 || updatedChats > 0) {
+      this.log(`Resolved WhatsApp contact names (${mapped} LID mappings, upgraded ${updatedChats} chats).`);
+    }
+    return { mapped, updatedChats };
+  }
+
   async start(): Promise<void> {
     this.stopped = false;
     if (this.reconnectTimer) {
@@ -315,6 +375,7 @@ export class WhatsAppHolder extends EventEmitter {
     }
 
     fs.mkdirSync(this.authDir, { recursive: true });
+    this.importLidMappingsFromAuthDir();
     this.setState("connecting", { lastError: undefined, pairingCode: undefined });
     this.log("Starting WhatsApp Linked Device socket...");
 
@@ -437,13 +498,23 @@ export class WhatsAppHolder extends EventEmitter {
         }
       });
 
-      sock.ev.on("messaging-history.set", ({ chats, contacts, messages }) => {
+      sock.ev.on("lid-mapping.update", (mapping) => {
+        if (mapping?.lid && mapping?.pn) {
+          this.store.upsertLidMapping(mapping.lid, mapping.pn);
+          this.emitUpdate();
+        }
+      });
+
+      sock.ev.on("messaging-history.set", ({ chats, contacts, messages, lidPnMappings }) => {
         let addedChats = 0;
         let addedMsgs = 0;
-        for (const c of contacts ?? []) {
-          if (c.id && !isIgnorableJid(c.id)) {
-            this.store.upsertContact(c.id, c.name ?? undefined, c.notify ?? undefined);
+        for (const lm of lidPnMappings ?? []) {
+          if (lm?.lid && lm?.pn) {
+            this.store.upsertLidMapping(lm.lid, lm.pn);
           }
+        }
+        for (const c of contacts ?? []) {
+          this.ingestContact(c);
         }
         for (const ch of chats ?? []) {
           if (!ch.id || isIgnorableJid(ch.id)) continue;
@@ -459,6 +530,7 @@ export class WhatsAppHolder extends EventEmitter {
         for (const m of messages ?? []) {
           if (this.ingestMessage(m, false)) addedMsgs++;
         }
+        this.importLidMappingsFromAuthDir();
         if (addedChats > 0 || addedMsgs > 0) {
           this.log(`WhatsApp history sync: ${addedChats} chats, ${addedMsgs} messages cached.`);
           this.emitUpdate();
@@ -467,18 +539,16 @@ export class WhatsAppHolder extends EventEmitter {
 
       sock.ev.on("contacts.upsert", (contacts) => {
         for (const c of contacts) {
-          if (c.id && !isIgnorableJid(c.id)) {
-            this.store.upsertContact(c.id, c.name ?? undefined, c.notify ?? undefined);
-          }
+          this.ingestContact(c);
         }
+        this.store.backfillChatNames();
       });
 
       sock.ev.on("contacts.update", (contacts) => {
         for (const c of contacts) {
-          if (c.id && !isIgnorableJid(c.id)) {
-            this.store.upsertContact(c.id, c.name ?? undefined, c.notify ?? undefined);
-          }
+          this.ingestContact(c);
         }
+        this.store.backfillChatNames();
       });
 
       sock.ev.on("groups.upsert", (groups) => {
@@ -583,6 +653,9 @@ export class WhatsAppHolder extends EventEmitter {
     const pushName = m.pushName?.trim();
     if (!fromMe && pushName && !isIgnorableJid(senderJid)) {
       this.store.upsertContact(senderJid, undefined, pushName);
+      if (!chatJid.endsWith("@g.us") && !isPlaceholderName(pushName, chatJid)) {
+        this.store.upsertContact(chatJid, undefined, pushName);
+      }
     }
     const senderName = fromMe
       ? "Me"
@@ -721,6 +794,7 @@ export class WhatsAppHolder extends EventEmitter {
       this.sock.ev.removeAllListeners("messages.upsert");
       this.sock.ev.removeAllListeners("chats.upsert");
       this.sock.ev.removeAllListeners("chats.update");
+      this.sock.ev.removeAllListeners("lid-mapping.update");
       this.sock.ev.removeAllListeners("contacts.upsert");
       this.sock.ev.removeAllListeners("contacts.update");
       this.sock.ev.removeAllListeners("groups.upsert");

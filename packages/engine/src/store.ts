@@ -5,6 +5,7 @@ import path from "node:path";
 export interface ChatRecord {
   jid: string;
   name: string;
+  phone?: string;
   isGroup: boolean;
   unreadCount: number;
   mutedInBrief: boolean;
@@ -84,6 +85,35 @@ export interface StoreStats {
 
 const FTS_RESERVED = new Set(["AND", "OR", "NOT", "NEAR"]);
 
+export function isPlaceholderName(name: string | null | undefined, jid: string): boolean {
+  const n = (name ?? "").trim();
+  if (!n) return true;
+  if (n === jid) return true;
+  const userPart = jid.split("@")[0] ?? "";
+  if (userPart && n === userPart) return true;
+  // Pure digits / phone-only string (e.g. "280367042957481" or "+919876543210")
+  if (/^\+?[\d\s()-]{6,}$/.test(n)) return true;
+  return false;
+}
+
+function normalizePnJid(input: string): { pnJid: string; phone: string } | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  const user = trimmed.split("@")[0]?.split(":")[0] ?? "";
+  const digits = user.replace(/\D/g, "");
+  if (digits.length < 7 || digits.length > 15) return null;
+  return { pnJid: `${digits}@s.whatsapp.net`, phone: `+${digits}` };
+}
+
+function normalizeLidJid(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  const user = trimmed.split("@")[0]?.split(":")[0] ?? "";
+  const digits = user.replace(/\D/g, "");
+  if (!digits) return null;
+  return `${digits}@lid`;
+}
+
 /**
  * Safely converts free-text user queries into an FTS5 MATCH query without
  * triggering syntax errors on punctuation, colons, hyphens, or boolean ops.
@@ -157,6 +187,13 @@ export class BriefStore {
         phone TEXT NOT NULL DEFAULT ''
       );
 
+      CREATE TABLE IF NOT EXISTS lid_mappings (
+        lid TEXT PRIMARY KEY,
+        pn_jid TEXT NOT NULL,
+        phone TEXT NOT NULL DEFAULT ''
+      );
+      CREATE INDEX IF NOT EXISTS idx_lid_mappings_pn ON lid_mappings(pn_jid);
+
       CREATE TABLE IF NOT EXISTS sync_meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -214,8 +251,60 @@ export class BriefStore {
     ensureColumn("messages", "file_size", "INTEGER NOT NULL DEFAULT 0");
   }
 
+  upsertLidMapping(lidInput: string, pnInput: string): void {
+    const lid = normalizeLidJid(lidInput);
+    const pn = normalizePnJid(pnInput);
+    if (!lid || !pn) return;
+
+    this.db
+      .prepare(`
+        INSERT INTO lid_mappings (lid, pn_jid, phone)
+        VALUES (?, ?, ?)
+        ON CONFLICT(lid) DO UPDATE SET
+          pn_jid = excluded.pn_jid,
+          phone = excluded.phone
+      `)
+      .run(lid, pn.pnJid, pn.phone);
+
+    // Immediately upgrade the @lid chat name if it only holds a placeholder
+    const chat = this.db.prepare(`SELECT name, is_group FROM chats WHERE jid = ?`).get(lid) as
+      | { name: string; is_group: number }
+      | undefined;
+    if (chat && chat.is_group === 0 && isPlaceholderName(chat.name, lid)) {
+      const resolved = this.resolveDisplayName(lid);
+      if (resolved && resolved !== chat.name) {
+        this.db.prepare(`UPDATE chats SET name = ? WHERE jid = ?`).run(resolved, lid);
+      }
+    }
+  }
+
+  private resolvePhoneForJid(jid: string): string {
+    if (jid.endsWith("@g.us")) return "";
+    if (jid.endsWith("@s.whatsapp.net")) {
+      const digits = (jid.split("@")[0]?.split(":")[0] ?? "").replace(/\D/g, "");
+      return digits ? `+${digits}` : "";
+    }
+    if (jid.endsWith("@lid")) {
+      const m = this.db.prepare(`SELECT phone FROM lid_mappings WHERE lid = ?`).get(jid) as
+        | { phone?: string }
+        | undefined;
+      if (m?.phone) return m.phone;
+    }
+    const ct = this.db.prepare(`SELECT phone FROM contacts WHERE jid = ?`).get(jid) as
+      | { phone?: string }
+      | undefined;
+    if (ct?.phone) {
+      const digits = ct.phone.replace(/\D/g, "");
+      return digits ? `+${digits}` : "";
+    }
+    return "";
+  }
+
   upsertContact(jid: string, name?: string, notify?: string, phone?: string): void {
     if (!jid) return;
+    const cleanName = name?.trim() ?? "";
+    const cleanNotify = notify?.trim() ?? "";
+    const cleanPhone = phone?.trim() ?? "";
     const stmt = this.db.prepare(`
       INSERT INTO contacts (jid, name, notify, phone)
       VALUES (?, ?, ?, ?)
@@ -224,29 +313,110 @@ export class BriefStore {
         notify = CASE WHEN excluded.notify != '' THEN excluded.notify ELSE contacts.notify END,
         phone = CASE WHEN excluded.phone != '' THEN excluded.phone ELSE contacts.phone END
     `);
-    stmt.run(jid, name?.trim() ?? "", notify?.trim() ?? "", phone?.trim() ?? "");
+    stmt.run(jid, cleanName, cleanNotify, cleanPhone);
 
-    const bestName = name?.trim() || notify?.trim();
-    if (bestName) {
-      this.db
-        .prepare(`UPDATE chats SET name = ? WHERE jid = ? AND (name = '' OR name = jid)`)
-        .run(bestName, jid);
+    const bestName = cleanName || cleanNotify;
+    if (bestName && !isPlaceholderName(bestName, jid)) {
+      // Upgrade direct chat row if it currently has a numeric/raw placeholder
+      const directChat = this.db.prepare(`SELECT name, is_group FROM chats WHERE jid = ?`).get(jid) as
+        | { name: string; is_group: number }
+        | undefined;
+      if (directChat && directChat.is_group === 0 && isPlaceholderName(directChat.name, jid)) {
+        this.db.prepare(`UPDATE chats SET name = ? WHERE jid = ?`).run(bestName, jid);
+      }
+
+      // Also upgrade any @lid chat mapped to this @s.whatsapp.net JID!
+      const mappedLids = this.db
+        .prepare(`SELECT lid FROM lid_mappings WHERE pn_jid = ?`)
+        .all(jid) as Array<{ lid: string }>;
+      for (const row of mappedLids) {
+        const lidChat = this.db
+          .prepare(`SELECT name, is_group FROM chats WHERE jid = ?`)
+          .get(row.lid) as { name: string; is_group: number } | undefined;
+        if (lidChat && lidChat.is_group === 0 && isPlaceholderName(lidChat.name, row.lid)) {
+          this.db.prepare(`UPDATE chats SET name = ? WHERE jid = ?`).run(bestName, row.lid);
+        }
+      }
     }
   }
 
   resolveDisplayName(jid: string): string {
+    // 1. Direct contact record on this JID
     const contact = this.db
       .prepare(`SELECT name, notify, phone FROM contacts WHERE jid = ?`)
       .get(jid) as { name?: string; notify?: string; phone?: string } | undefined;
-    if (contact?.name) return contact.name;
-    if (contact?.notify) return contact.notify;
+    if (contact?.name && !isPlaceholderName(contact.name, jid)) return contact.name;
+    if (contact?.notify && !isPlaceholderName(contact.notify, jid)) return contact.notify;
 
-    const chat = this.db.prepare(`SELECT name FROM chats WHERE jid = ?`).get(jid) as
-      | { name?: string }
+    // 2. Linked LID -> PN contact record
+    let mappedPhone = "";
+    if (jid.endsWith("@lid")) {
+      const mapping = this.db
+        .prepare(`SELECT pn_jid, phone FROM lid_mappings WHERE lid = ?`)
+        .get(jid) as { pn_jid: string; phone: string } | undefined;
+      if (mapping) {
+        mappedPhone = mapping.phone;
+        const pnContact = this.db
+          .prepare(`SELECT name, notify FROM contacts WHERE jid = ?`)
+          .get(mapping.pn_jid) as { name?: string; notify?: string } | undefined;
+        if (pnContact?.name && !isPlaceholderName(pnContact.name, mapping.pn_jid)) {
+          return pnContact.name;
+        }
+        if (pnContact?.notify && !isPlaceholderName(pnContact.notify, mapping.pn_jid)) {
+          return pnContact.notify;
+        }
+      }
+    }
+
+    // 3. Existing non-placeholder chat name
+    const chat = this.db.prepare(`SELECT name, is_group FROM chats WHERE jid = ?`).get(jid) as
+      | { name?: string; is_group: number }
       | undefined;
-    if (chat?.name) return chat.name;
-    if (contact?.phone) return contact.phone;
+    if (chat?.name && (chat.is_group === 1 || !isPlaceholderName(chat.name, jid))) {
+      return chat.name;
+    }
+
+    // 4. Latest non-placeholder incoming pushName from messages in this DM
+    if (!jid.endsWith("@g.us")) {
+      const msg = this.db
+        .prepare(`
+          SELECT sender_name FROM messages
+          WHERE chat_jid = ? AND from_me = 0 AND sender_name != '' AND sender_name != 'Me'
+          ORDER BY ts DESC
+          LIMIT 5
+        `)
+        .all(jid) as Array<{ sender_name: string }>;
+      for (const row of msg) {
+        if (!isPlaceholderName(row.sender_name, jid)) {
+          return row.sender_name;
+        }
+      }
+    }
+
+    // 5. Real mapped phone number (+91...) instead of raw opaque @lid digits
+    if (mappedPhone) return mappedPhone;
+    if (contact?.phone) {
+      const digits = contact.phone.replace(/\D/g, "");
+      if (digits) return `+${digits}`;
+    }
     return jid.split("@")[0] || jid;
+  }
+
+  backfillChatNames(): number {
+    const dmChats = this.db
+      .prepare(`SELECT jid, name FROM chats WHERE is_group = 0`)
+      .all() as Array<{ jid: string; name: string }>;
+    const updateStmt = this.db.prepare(`UPDATE chats SET name = ? WHERE jid = ?`);
+    let updated = 0;
+    for (const ch of dmChats) {
+      if (!isPlaceholderName(ch.name, ch.jid)) continue;
+      const resolved = this.resolveDisplayName(ch.jid);
+      if (resolved && resolved !== ch.name) {
+        updateStmt.run(resolved, ch.jid);
+        updated++;
+      }
+    }
+    return updated;
   }
 
   upsertChat(chat: Partial<ChatRecord> & { jid: string }): void {
@@ -269,10 +439,14 @@ export class BriefStore {
       | undefined;
 
     const isGroup = chat.isGroup ?? (existing ? existing.is_group === 1 : chat.jid.endsWith("@g.us"));
+    const incomingName = chat.name && chat.name.trim() ? chat.name.trim() : "";
+    const existingName = existing?.name ?? "";
     const name =
-      (chat.name && chat.name.trim()) ||
-      existing?.name ||
-      this.resolveDisplayName(chat.jid);
+      (incomingName && (isGroup || !isPlaceholderName(incomingName, chat.jid)))
+        ? incomingName
+        : (existingName && (isGroup || !isPlaceholderName(existingName, chat.jid)))
+          ? existingName
+          : this.resolveDisplayName(chat.jid) || incomingName || existingName;
     const unreadCount =
       chat.unreadCount !== undefined ? Math.max(0, chat.unreadCount) : (existing?.unread_count ?? 0);
     const mutedInBrief =
@@ -398,6 +572,7 @@ export class BriefStore {
     return rows.map((r) => ({
       jid: r.jid,
       name: r.name || r.jid.split("@")[0] || r.jid,
+      phone: r.is_group === 1 ? "" : this.resolvePhoneForJid(r.jid),
       isGroup: r.is_group === 1,
       unreadCount: r.unread_count,
       mutedInBrief: r.muted_in_brief === 1,
@@ -721,13 +896,14 @@ export class BriefStore {
 
     const chatRows = this.db
       .prepare(`
-        SELECT jid, name, is_group, last_message_ts
-        FROM chats
-        WHERE LOWER(name) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?) OR jid LIKE ?
-        ORDER BY last_message_ts DESC
+        SELECT c.jid, c.name, c.is_group, c.last_message_ts
+        FROM chats c
+        LEFT JOIN lid_mappings lm ON lm.lid = c.jid
+        WHERE LOWER(c.name) LIKE LOWER(?) OR LOWER(c.jid) LIKE LOWER(?) OR c.jid LIKE ? OR lm.phone LIKE ? OR lm.pn_jid LIKE ?
+        ORDER BY c.last_message_ts DESC
         LIMIT ?
       `)
-      .all(likeName, likeName, likeDigits, safeLimit) as Array<{
+      .all(likeName, likeName, likeDigits, likeDigits, likeDigits, safeLimit) as Array<{
       jid: string;
       name: string;
       is_group: number;
@@ -775,11 +951,11 @@ export class BriefStore {
       .map((item) => {
         const last = lastMsgStmt.get(item.jid) as { body?: string } | undefined;
         const policy = this.isSendAllowed(item.jid, item.isGroup);
-        return {
-          jid: item.jid,
-          name: item.name,
-          phone: item.isGroup ? "" : item.jid.split("@")[0] || "",
-          isGroup: item.isGroup,
+      return {
+        jid: item.jid,
+        name: item.name,
+        phone: item.isGroup ? "" : this.resolvePhoneForJid(item.jid) || item.jid.split("@")[0] || "",
+        isGroup: item.isGroup,
           lastMessageTs: item.lastMessageTs,
           lastMessagePreview: (last?.body ?? "").slice(0, 120),
           sendAllowed: policy.allowed,
@@ -1089,6 +1265,7 @@ export class BriefStore {
       DELETE FROM messages_fts;
       DELETE FROM chats;
       DELETE FROM contacts;
+      DELETE FROM lid_mappings;
       DELETE FROM sync_meta;
     `);
   }

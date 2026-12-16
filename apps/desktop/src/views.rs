@@ -719,6 +719,7 @@ pub fn render_whatsapp(
             .filter(|c| {
                 filter_q.is_empty()
                     || c.name.to_ascii_lowercase().contains(&filter_q)
+                    || c.phone.to_ascii_lowercase().contains(&filter_q)
                     || c.jid.to_ascii_lowercase().contains(&filter_q)
             })
             .take(30)
@@ -908,7 +909,14 @@ pub fn render_whatsapp(
                                         .flex()
                                         .flex_col()
                                         .child(div().text_size(px(13.)).text_color(p.text).child(ch.name.clone()))
-                                        .child(ui::muted(p, format!("{} unread", ch.unread_count))),
+                                        .child(ui::muted(
+                                            p,
+                                            if !ch.is_group && !ch.phone.is_empty() && ch.phone != ch.name {
+                                                format!("{} · {} unread", ch.phone, ch.unread_count)
+                                            } else {
+                                                format!("{} unread", ch.unread_count)
+                                            },
+                                        )),
                                 ),
                         )
                         .child(

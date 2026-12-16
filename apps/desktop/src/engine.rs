@@ -182,6 +182,8 @@ pub struct EngineStatus {
 pub struct ChatItem {
     pub jid: String,
     pub name: String,
+    #[serde(default)]
+    pub phone: String,
     pub is_group: bool,
     pub unread_count: u64,
     pub muted_in_brief: bool,
