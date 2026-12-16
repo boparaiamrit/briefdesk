@@ -13,15 +13,30 @@ mod views;
 extern crate gpui_kit as gpui;
 
 use crate::config::{DEFAULT_IPC_PORT, DesktopConfig, SingleInstanceLock};
-use crate::engine::{BriefPreview, ChatItem, EngineStatus, GwsVerifyResult};
+use crate::engine::{
+    BriefCalendarSection, BriefEmailsSection, BriefPreview, BriefTasksSection, BriefWaSection,
+    CalendarPreviewEvent, ChatItem, EmailPreviewItem, EngineStatus, GwsAuthStatus,
+    GwsVerifyResult, OnboardingPrereqs, ProbeResult, StoreStats, VsCodeAgentsStatus,
+    WaStatusSnapshot, WaUnreadPreview,
+};
 use crate::tray::{Tray, TrayAction, TrayMood};
 use crate::ui::{Pal, Tone};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
+
+fn brand_icon_image() -> Arc<Image> {
+    static IMG: OnceLock<Arc<Image>> = OnceLock::new();
+    Arc::clone(IMG.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../../assets/briefdesk.png").to_vec(),
+        ))
+    }))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Page {
@@ -71,6 +86,7 @@ pub enum WorkerEvent {
 pub struct AppState {
     pub cfg: DesktopConfig,
     pub page: Page,
+    pub demo_mode: bool,
     pub autostart: bool,
     pub engine_online: bool,
     pub engine_error: Option<String>,
@@ -321,6 +337,7 @@ impl Render for MainView {
                 let mut temp_dummy = AppState {
                     cfg: snap_cfg,
                     page: current_page,
+                    demo_mode: st.demo_mode,
                     autostart: st.autostart,
                     engine_online: st.engine_online,
                     engine_error: st.engine_error.clone(),
@@ -368,14 +385,9 @@ impl Render for MainView {
                             .gap(px(10.))
                             .px(px(6.))
                             .child(
-                                div()
-                                    .size(px(30.))
-                                    .rounded(px(8.))
-                                    .bg(p.accent)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(ui::icon("sparkles", 16., p.accent_fg)),
+                                img(ImageSource::Image(brand_icon_image()))
+                                    .size(px(32.))
+                                    .flex_none(),
                             )
                             .child(
                                 div()
@@ -392,7 +404,7 @@ impl Render for MainView {
                                         div()
                                             .text_size(px(11.))
                                             .text_color(p.text3)
-                                            .child("v0.1.0 · Read-Only"),
+                                            .child(format!("v{} · Read-Only", env!("CARGO_PKG_VERSION"))),
                                     ),
                             ),
                     )
@@ -658,23 +670,30 @@ fn start_ui_loop(cx: &mut App) {
                     }
                 }
 
-                // Periodic background status refresh (faster while awaiting QR scan)
-                let poll_interval = {
-                    let st = cx.global::<AppState>();
-                    let awaiting_qr = st
-                        .status
-                        .as_ref()
-                        .map(|s| matches!(s.whatsapp.state.as_str(), "connecting" | "qr_ready" | "pairing_code"))
-                        .unwrap_or(true);
-                    if awaiting_qr {
-                        Duration::from_secs(2)
-                    } else {
-                        Duration::from_secs(6)
+                // Periodic background status refresh (skipped in static demo screenshot mode)
+                if !cx.global::<AppState>().demo_mode {
+                    let poll_interval = {
+                        let st = cx.global::<AppState>();
+                        let awaiting_qr = st
+                            .status
+                            .as_ref()
+                            .map(|s| {
+                                matches!(
+                                    s.whatsapp.state.as_str(),
+                                    "connecting" | "qr_ready" | "pairing_code"
+                                )
+                            })
+                            .unwrap_or(true);
+                        if awaiting_qr {
+                            Duration::from_secs(2)
+                        } else {
+                            Duration::from_secs(6)
+                        }
+                    };
+                    if last_poll.elapsed() >= poll_interval {
+                        last_poll = Instant::now();
+                        dispatch_action(cx, AppAction::RefreshStatus);
                     }
-                };
-                if last_poll.elapsed() >= poll_interval {
-                    last_poll = Instant::now();
-                    dispatch_action(cx, AppAction::RefreshStatus);
                 }
 
                 // Sync tray mood + tooltip
@@ -724,34 +743,216 @@ fn start_ui_loop(cx: &mut App) {
     .detach();
 }
 
+fn build_demo_state(page: Page) -> (EngineStatus, BriefPreview, GwsVerifyResult, Vec<ChatItem>, Vec<String>) {
+    let gws = GwsAuthStatus {
+        installed: true,
+        binary_path: Some(r"C:\Users\alex\AppData\Roaming\npm\node_modules\@googleworkspace\cli\bin\gws.exe".into()),
+        authenticated: true,
+        token_valid: true,
+        user: Some("alex.morgan@meridiangroup.example".into()),
+        project_id: Some("meridian-workspace".into()),
+        scopes: vec![
+            "calendar.readonly".into(),
+            "gmail.readonly".into(),
+            "tasks.readonly".into(),
+            "drive.readonly".into(),
+        ],
+        client_config_path: r"C:\Users\alex\.config\gws\client_secret.json".into(),
+        client_config_exists: true,
+        error: None,
+    };
+
+    let wa = if page == Page::WhatsApp {
+        WaStatusSnapshot {
+            state: "qr_ready".into(),
+            qr: Some("2@MeridianGroupSampleLinkedDeviceQRPayloadForBriefDeskShowcase0123456789ABCDEF".into()),
+            qr_generated_at: Some(1_765_860_000_000),
+            pairing_code: None,
+            phone_number: None,
+            self_name: None,
+            self_jid: None,
+            connected_since: None,
+            last_error: None,
+            stats: StoreStats::default(),
+        }
+    } else {
+        WaStatusSnapshot {
+            state: "connected".into(),
+            qr: None,
+            qr_generated_at: None,
+            pairing_code: None,
+            phone_number: None,
+            self_name: Some("Alex Morgan".into()),
+            self_jid: Some("15550101234@s.whatsapp.net".into()),
+            connected_since: Some(1_765_850_000_000),
+            last_error: None,
+            stats: StoreStats {
+                chat_count: 148,
+                message_count: 4210,
+                unread_chat_count: 3,
+                unread_message_total: 6,
+            },
+        }
+    };
+
+    let status = EngineStatus {
+        version: env!("CARGO_PKG_VERSION").into(),
+        mcp_url: "http://127.0.0.1:4829/mcp".into(),
+        data_dir: r"C:\Users\alex\AppData\Local\BriefDesk".into(),
+        prereqs: OnboardingPrereqs {
+            node_installed: true,
+            node_version: Some("v24.22.3".into()),
+            npm_installed: true,
+            gcloud_installed: true,
+            gws_status: gws.clone(),
+        },
+        gws,
+        whatsapp: wa,
+        vscode: Some(VsCodeAgentsStatus {
+            claude_installed: true,
+            claude_cli_found: true,
+            claude_wired: true,
+            codex_installed: true,
+            codex_wired: true,
+            claude_commands_dir: r"C:\Users\alex\.claude\commands".into(),
+            codex_skills_dir: r"C:\Users\alex\.codex\skills".into(),
+            codex_config_path: r"C:\Users\alex\.codex\config.toml".into(),
+        }),
+    };
+
+    let preview = BriefPreview {
+        generated_at: "2026-12-16T09:00:00Z".into(),
+        calendar: BriefCalendarSection {
+            count: 3,
+            events: vec![
+                CalendarPreviewEvent {
+                    summary: "Platform Standup (Engineering)".into(),
+                    start: "09:30 AM".into(),
+                    end: "09:50 AM".into(),
+                    location: Some("Google Meet".into()),
+                },
+                CalendarPreviewEvent {
+                    summary: "Q1 Release Architecture Review".into(),
+                    start: "11:30 AM".into(),
+                    end: "12:15 PM".into(),
+                    location: Some("Google Meet".into()),
+                },
+                CalendarPreviewEvent {
+                    summary: "Design Sync — Meridian Mobile".into(),
+                    start: "03:00 PM".into(),
+                    end: "03:45 PM".into(),
+                    location: Some("Room 4B".into()),
+                },
+            ],
+        },
+        emails: BriefEmailsSection {
+            unread_estimate: 12,
+            messages: vec![
+                EmailPreviewItem {
+                    id: "m1".into(),
+                    from: "Priya Nair".into(),
+                    subject: "Sign-off needed: v2.4 rollout checklist".into(),
+                    date: "08:42 AM".into(),
+                },
+                EmailPreviewItem {
+                    id: "m2".into(),
+                    from: "Jordan Lee".into(),
+                    subject: "Updated latency benchmarks for India relay".into(),
+                    date: "08:15 AM".into(),
+                },
+                EmailPreviewItem {
+                    id: "m3".into(),
+                    from: "Finance Ops".into(),
+                    subject: "AWS reserved instance renewal summary".into(),
+                    date: "Yesterday".into(),
+                },
+            ],
+        },
+        tasks: BriefTasksSection { count: 4 },
+        whatsapp: BriefWaSection {
+            unread_chat_count: 3,
+            unread_message_total: 6,
+            direct_messages: vec![WaUnreadPreview {
+                chat_name: "Rohan Verma".into(),
+                unread_count: 2,
+                waiting_minutes: 18,
+            }],
+            groups: vec![],
+        },
+    };
+
+    let verify = GwsVerifyResult {
+        calendar: ProbeResult { ok: true, count: Some(3), error: None },
+        gmail: ProbeResult { ok: true, count: Some(12), error: None },
+        tasks: ProbeResult { ok: true, count: Some(4), error: None },
+    };
+
+    let logs = vec![
+        "[09:00:01] BriefDesk engine starting (port=4829, read-only=true)".into(),
+        "[09:00:01] Listening on http://127.0.0.1:4829 (MCP: /mcp)".into(),
+        "[09:00:02] Reused existing gws CLI session (alex.morgan@meridiangroup.example)".into(),
+        "[09:00:03] WhatsApp Linked Device connected as Alex Morgan.".into(),
+        "[09:00:04] WhatsApp history sync: 148 chats, 4210 messages cached.".into(),
+        "[09:00:05] Wired Claude Code MCP & Codex MCP (/today, /pending, /brief).".into(),
+    ];
+
+    (status, preview, verify, Vec::new(), logs)
+}
+
 fn main() {
     config::enable_dpi_awareness();
     let args: Vec<String> = std::env::args().collect();
     let background = args.iter().any(|a| a == "--background");
+    let demo_mode = args.iter().any(|a| a == "--demo-state");
+    let initial_page = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--page="))
+        .map(|p| match p {
+            "gws" => Page::GoogleWorkspace,
+            "whatsapp" => Page::WhatsApp,
+            "vscode" => Page::VsCodeSkills,
+            _ => Page::Overview,
+        })
+        .unwrap_or(Page::Overview);
 
-    let lock = match SingleInstanceLock::acquire(DEFAULT_IPC_PORT) {
-        Ok(l) => l,
-        Err(()) => {
-            if !background {
-                SingleInstanceLock::notify_existing(DEFAULT_IPC_PORT, "show");
+    let _mutex_guard = if demo_mode {
+        None
+    } else {
+        let lock = match SingleInstanceLock::acquire(DEFAULT_IPC_PORT) {
+            Ok(l) => l,
+            Err(()) => {
+                if !background {
+                    SingleInstanceLock::notify_existing(DEFAULT_IPC_PORT, "show");
+                }
+                return;
             }
-            return;
+        };
+        let (guard, listener_opt) = lock.split();
+        if let Some(listener) = listener_opt {
+            std::thread::spawn(move || {
+                for _conn in listener.incoming().flatten() {
+                    SHOW_REQUESTED.store(true, Ordering::SeqCst);
+                }
+            });
         }
+        Some(guard)
     };
 
-    // Keep Named Mutex alive for the entire process lifetime; listen for relaunch focus pings
-    let (_mutex_guard, listener_opt) = lock.split();
-    if let Some(listener) = listener_opt {
-        std::thread::spawn(move || {
-            for _conn in listener.incoming().flatten() {
-                SHOW_REQUESTED.store(true, Ordering::SeqCst);
-            }
-        });
-    }
-
-    let cfg = config::load_desktop_config();
-    let autostart = config::is_autostart_enabled();
-    let initial_engine_err = engine::ensure_engine_spawned(cfg.engine_port).err();
+    let cfg = if demo_mode {
+        DesktopConfig::default()
+    } else {
+        config::load_desktop_config()
+    };
+    let autostart = if demo_mode {
+        true
+    } else {
+        config::is_autostart_enabled()
+    };
+    let initial_engine_err = if demo_mode {
+        None
+    } else {
+        engine::ensure_engine_spawned(cfg.engine_port).err()
+    };
 
     let (worker_tx, worker_rx) = mpsc::channel::<WorkerEvent>();
 
@@ -759,22 +960,34 @@ fn main() {
         .with_assets(assets::AllAssets)
         .run(move |cx| {
             init(cx);
-            cx.set_quit_mode(QuitMode::Explicit);
+            cx.set_quit_mode(if demo_mode {
+                QuitMode::LastWindowClosed
+            } else {
+                QuitMode::Explicit
+            });
 
-            let tray = Tray::new(autostart);
+            let tray = if demo_mode { None } else { Tray::new(autostart) };
             let dark_mode = cfg.dark_mode;
+
+            let (status, preview, gws_verify, chats, logs, engine_online) = if demo_mode {
+                let (s, pr, v, ch, lg) = build_demo_state(initial_page);
+                (Some(s), Some(pr), Some(v), ch, lg, true)
+            } else {
+                (None, None, None, Vec::new(), Vec::new(), false)
+            };
 
             cx.set_global(AppState {
                 cfg,
-                page: Page::Overview,
+                page: initial_page,
+                demo_mode,
                 autostart,
-                engine_online: false,
+                engine_online,
                 engine_error: initial_engine_err,
-                status: None,
-                chats: Vec::new(),
-                logs: Vec::new(),
-                preview: None,
-                gws_verify: None,
+                status,
+                chats,
+                logs,
+                preview,
+                gws_verify,
                 phone_input: String::new(),
                 busy_preview: false,
                 busy_gws: false,
