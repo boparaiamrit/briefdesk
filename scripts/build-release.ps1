@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Builds a self-contained portable Windows release of BriefDesk (briefdesk.exe + compiled Node 24 engine + skills).
 #>
@@ -52,4 +52,23 @@ if (-not $SkipZip) {
     Write-Host "=== Release ZIP ready: $zipPath ===" -ForegroundColor Green
 } else {
     Write-Host "=== Staged release ready: $stageDir ===" -ForegroundColor Green
+}
+
+Write-Host "=== 4. Building Windows per-user Inno Setup installer ===" -ForegroundColor Cyan
+$isccCandidates = @(
+    (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+    (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+    "C:\Program Files\Inno Setup 6\ISCC.exe"
+) | Where-Object { $_ -and (Test-Path $_) }
+
+$iscc = $isccCandidates | Select-Object -First 1
+if ($iscc) {
+    $issFile = Join-Path $repoRoot "packaging\windows\briefdesk.iss"
+    $outName = "briefdesk-v$Version-windows-x64-setup"
+    & $iscc "/DAppVersion=$Version" "/DOutputName=$outName" "/DStageDir=$stageDir" $issFile
+    if ($LASTEXITCODE -ne 0) { throw "Inno Setup installer build failed" }
+    Write-Host "=== Windows Installer ready: $(Join-Path $repoRoot "dist\$outName.exe") ===" -ForegroundColor Green
+} else {
+    Write-Warning "ISCC.exe (Inno Setup 6) not found — skipped building Windows setup.exe."
 }

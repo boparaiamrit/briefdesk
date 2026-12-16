@@ -114,13 +114,13 @@ All 15 tools (8 read-only Workspace/WhatsApp tools + 7 guarded WhatsApp contact,
 
 ## Install
 
-Download the latest portable archive from the [latest release](https://github.com/boparaiamrit/briefdesk/releases/latest):
+Download from the [latest release](https://github.com/boparaiamrit/briefdesk/releases/latest) (requires [Node.js 24+](https://nodejs.org/) for built-in `node:sqlite`):
 
-| System | Portable archive | Requirements |
+| System | Installer (recommended — starts at login) | Or portable archive |
 | --- | --- | --- |
-| Windows 10 & 11 (x64) | `BriefDesk-v<version>-win64.zip` | [Node.js 24+](https://nodejs.org/) (`node:sqlite` built-in) |
+| Windows 10 & 11 (x64) | `briefdesk-v<version>-windows-x64-setup.exe` | `BriefDesk-v<version>-win64.zip` |
 
-Extract anywhere and launch **`briefdesk.exe`**.
+The installer installs cleanly per-user into `%LOCALAPPDATA%\BriefDesk\bin` with **zero admin / UAC prompt**, enables **Start at Windows Login (`--background`)** by default, adds a Start Menu shortcut, and preserves your WhatsApp session, downloads, and auth token across upgrades.
 
 ## Quick start
 

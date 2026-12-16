@@ -1005,7 +1005,7 @@ fn main() {
     let autostart = if demo_mode {
         true
     } else {
-        config::is_autostart_enabled()
+        config::sync_autostart_on_boot(&cfg)
     };
     let initial_engine_err = if demo_mode {
         None

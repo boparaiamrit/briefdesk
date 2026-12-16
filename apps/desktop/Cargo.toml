@@ -1,6 +1,6 @@
 [package]
 name = "briefdesk"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "BriefDesk — Standalone Windows tray app for Google Workspace (gws) onboarding, persistent read-only WhatsApp Linked Device sync, and unified MCP + VS Code skills."
 license = "MIT"

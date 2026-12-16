@@ -235,6 +235,15 @@ pub fn set_autostart(_enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Automatically ensures Start-at-Windows-Login is registered when `cfg.start_at_login` is true
+/// (matching WinGlide and Phrasebar), while respecting if the user explicitly turned it off.
+pub fn sync_autostart_on_boot(cfg: &DesktopConfig) -> bool {
+    if cfg.start_at_login {
+        let _ = set_autostart(true);
+    }
+    is_autostart_enabled()
+}
+
 #[cfg(windows)]
 pub fn enable_dpi_awareness() {
     unsafe {
