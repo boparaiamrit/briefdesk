@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { BriefStore } from "../src/store.js";
 import {
+  classifyDisconnect,
   isIgnorableJid,
   normalizeWhatsAppMessage,
   reconcileUnreadUpdate,
@@ -107,5 +108,27 @@ describe("WhatsApp message normalization & helpers", () => {
     expect(shouldIgnoreQrWhilePairing("pairing_code", "1234-5678")).toBe(true);
     expect(shouldIgnoreQrWhilePairing("qr_ready", undefined)).toBe(false);
     expect(shouldIgnoreQrWhilePairing("connecting", undefined)).toBe(false);
+  });
+
+  it("handles Baileys 515 (restartRequired after QR scan) and 408 (QR expired) cleanly without scary error or long backoff", () => {
+    const postScan = classifyDisconnect(515);
+    expect(postScan.action).toBe("immediate_restart");
+    expect(postScan.state).toBe("connecting");
+    expect(postScan.showError).toBe(false);
+    expect(postScan.delayMs).toBeLessThanOrEqual(500);
+
+    const qrExpired = classifyDisconnect(408);
+    expect(qrExpired.action).toBe("qr_refresh");
+    expect(qrExpired.state).toBe("connecting");
+    expect(qrExpired.showError).toBe(false);
+    expect(qrExpired.delayMs).toBeLessThanOrEqual(2000);
+
+    const loggedOut = classifyDisconnect(401);
+    expect(loggedOut.action).toBe("logged_out");
+    expect(loggedOut.state).toBe("logged_out");
+
+    const netDrop = classifyDisconnect(503);
+    expect(netDrop.action).toBe("backoff");
+    expect(netDrop.showError).toBe(true);
   });
 });

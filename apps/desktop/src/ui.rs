@@ -231,6 +231,8 @@ pub fn pill(p: &Pal, tone: Tone, label: impl Into<SharedString>, with_dot: bool)
 
 pub fn card(p: &Pal) -> Div {
     div()
+        .w_full()
+        .min_w(px(0.))
         .rounded(px(12.))
         .bg(p.surface)
         .border_1()
@@ -301,6 +303,9 @@ pub fn btn(
 pub fn code_block(p: &Pal, lines: &[String], empty_text: &str) -> Div {
     let pp = *p;
     div()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
         .bg(p.code)
         .border_1()
         .border_color(p.line)

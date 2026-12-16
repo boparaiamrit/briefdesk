@@ -455,10 +455,12 @@ impl Render for MainView {
                 div()
                     .id(ui::sid("main-scroll"))
                     .flex_1()
+                    .min_w(px(0.))
                     .h_full()
                     .overflow_y_scroll()
+                    .overflow_x_hidden()
                     .p(px(24.))
-                    .child(content)
+                    .child(div().w_full().min_w(px(0.)).child(content))
                     .when_some(toast, |d, t| {
                         let (fg, bg) = p.tone(t.tone);
                         d.child(

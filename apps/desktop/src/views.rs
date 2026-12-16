@@ -578,17 +578,24 @@ pub fn render_whatsapp(
     );
 
     let mut root = div()
+        .w_full()
+        .min_w(px(0.))
         .flex()
         .flex_col()
         .gap(px(14.))
         .child(
             div()
+                .w_full()
+                .min_w(px(0.))
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(12.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.))
                         .flex()
                         .flex_col()
                         .gap(px(2.))
@@ -602,12 +609,16 @@ pub fn render_whatsapp(
                     p,
                     if connected {
                         Tone::Ok
-                    } else if state == "qr_ready" || state == "pairing_code" {
+                    } else if state == "qr_ready" || state == "pairing_code" || state == "connecting" {
                         Tone::Info
                     } else {
                         Tone::Warn
                     },
-                    state.to_string(),
+                    if state == "connecting" {
+                        "Connecting...".to_string()
+                    } else {
+                        state.to_string()
+                    },
                     true,
                 )),
         );
@@ -760,34 +771,40 @@ pub fn render_whatsapp(
                 })),
         );
     } else {
-        // QR Code + Phone Pairing Code linking card
+        // QR Code + Phone Pairing Code linking card (cleanly centered, zero right-edge overflow)
         let qr_section = div()
+            .w_full()
+            .min_w(px(0.))
             .flex()
             .flex_row()
             .flex_wrap()
             .gap(px(20.))
-            .items_start()
+            .items_center()
+            .justify_center()
             .child(if let Some(qr) = qr_opt {
-                render_qr_card(qr, 240.0)
+                render_qr_card(qr, 260.0)
             } else {
                 div()
-                    .size(px(240.))
+                    .w(px(260.))
+                    .h(px(260.))
+                    .flex_none()
                     .rounded(px(14.))
                     .bg(p.surface2)
                     .border_1()
                     .border_color(p.line2)
+                    .p(px(16.))
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(px(8.))
+                    .gap(px(10.))
                     .child(ui::icon("qr-code", 34., p.text3))
                     .child(ui::muted(
                         p,
                         if state == "connecting" {
-                            "Generating fresh QR..."
+                            "Completing WhatsApp handshake..."
                         } else {
-                            "Click Connect to generate QR"
+                            "Click Refresh QR to connect"
                         },
                     ))
             })
@@ -806,6 +823,7 @@ pub fn render_whatsapp(
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .gap(px(8.))
                             .child(ui::btn(
                                 p,
@@ -830,11 +848,13 @@ pub fn render_whatsapp(
                     .child(ui::h2(p, "Option 2 — Link with 8-Digit Phone Code"))
                     .child(
                         div()
+                            .w_full()
+                            .min_w(px(0.))
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(8.))
-                            .child(div().flex_1().child(ui::input_el(&phone_input_state)))
+                            .child(div().flex_1().min_w(px(0.)).child(ui::input_el(&phone_input_state)))
                             .child(ui::btn(
                                 p,
                                 "wa-pair-code",

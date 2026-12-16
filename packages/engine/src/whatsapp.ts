@@ -73,6 +73,32 @@ export function shouldIgnoreQrWhilePairing(
   return state === "pairing_code" && Boolean(pairingCode);
 }
 
+export interface DisconnectDecision {
+  action: "logged_out" | "immediate_restart" | "qr_refresh" | "backoff";
+  delayMs: number;
+  state: WaConnectionState;
+  showError: boolean;
+}
+
+/**
+ * Classifies Baileys connection close status codes:
+ * - 401 (loggedOut): phone unlinked this device; stop and ask user to re-scan.
+ * - 515 (restartRequired): normal post-QR handshake step; reconnect immediately without showing an error.
+ * - 408 (timedOut): QR window expired before scan; smoothly generate a fresh QR without backoff penalty.
+ */
+export function classifyDisconnect(statusCode: number | undefined): DisconnectDecision {
+  if (statusCode === DisconnectReason.loggedOut) {
+    return { action: "logged_out", delayMs: 0, state: "logged_out", showError: true };
+  }
+  if (statusCode === DisconnectReason.restartRequired) {
+    return { action: "immediate_restart", delayMs: 300, state: "connecting", showError: false };
+  }
+  if (statusCode === DisconnectReason.timedOut) {
+    return { action: "qr_refresh", delayMs: 1200, state: "connecting", showError: false };
+  }
+  return { action: "backoff", delayMs: 1500, state: "disconnected", showError: true };
+}
+
 function formatDuration(sec?: number | null): string {
   if (!sec || sec <= 0) return "";
   const total = Math.floor(sec);
@@ -320,9 +346,10 @@ export class WhatsAppHolder extends EventEmitter {
           const statusCode =
             err && "output" in err && err.output ? err.output.statusCode : undefined;
           const message = err?.message || "Connection closed";
-          this.log(`WhatsApp connection closed (code=${statusCode ?? "unknown"}): ${message}`);
+          const decision = classifyDisconnect(statusCode);
 
-          if (statusCode === DisconnectReason.loggedOut) {
+          if (decision.action === "logged_out") {
+            this.log(`WhatsApp connection closed (code=${statusCode}): ${message}`);
             this.setState("logged_out", {
               qr: undefined,
               connectedSince: undefined,
@@ -331,6 +358,35 @@ export class WhatsAppHolder extends EventEmitter {
             return;
           }
 
+          if (decision.action === "immediate_restart") {
+            this.reconnectAttempts = 0;
+            this.log("WhatsApp pairing accepted — completing encrypted handshake...");
+            this.setState("connecting", {
+              qr: undefined,
+              connectedSince: undefined,
+              lastError: undefined,
+            });
+            if (!this.stopped) {
+              this.scheduleReconnect(decision.delayMs);
+            }
+            return;
+          }
+
+          if (decision.action === "qr_refresh") {
+            this.reconnectAttempts = 0;
+            this.log("WhatsApp QR expired — generating a fresh QR code...");
+            this.setState("connecting", {
+              qr: undefined,
+              connectedSince: undefined,
+              lastError: undefined,
+            });
+            if (!this.stopped) {
+              this.scheduleReconnect(decision.delayMs);
+            }
+            return;
+          }
+
+          this.log(`WhatsApp connection closed (code=${statusCode ?? "unknown"}): ${message}`);
           this.setState("disconnected", {
             qr: undefined,
             connectedSince: undefined,
@@ -513,11 +569,16 @@ export class WhatsAppHolder extends EventEmitter {
     return true;
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(explicitDelayMs?: number): void {
     if (this.reconnectTimer || this.stopped) return;
-    this.reconnectAttempts++;
-    const delayMs = Math.min(30_000, 1500 * Math.pow(2, Math.min(this.reconnectAttempts - 1, 4)));
-    this.log(`Scheduling WhatsApp reconnect in ${Math.round(delayMs / 1000)}s...`);
+    let delayMs: number;
+    if (explicitDelayMs !== undefined) {
+      delayMs = explicitDelayMs;
+    } else {
+      this.reconnectAttempts++;
+      delayMs = Math.min(30_000, 1500 * Math.pow(2, Math.min(this.reconnectAttempts - 1, 4)));
+      this.log(`Scheduling WhatsApp reconnect in ${Math.round(delayMs / 1000)}s...`);
+    }
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.stopped) {
